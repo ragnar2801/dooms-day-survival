@@ -38,45 +38,45 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     baseMag: 30,
     tierMagBonus: [0, 8, 16],
     pellets: 1,
-    spreadRad: 0.016,
+    spreadRad: 0.015,
     range: 75,
-    knockback: 2.2,
-    recoilPitch: 0.018,
-    recoilYaw: 0.008,
+    knockback: 2.3,
+    recoilPitch: 0.017,
+    recoilYaw: 0.007,
     auto: true,
   },
   sawlauncher: {
     id: 'sawlauncher',
     name: 'Sawblade Launcher',
-    fireInterval: 0.52,
+    fireInterval: 0.5,
     reloadTime: 1.8,
-    baseDamage: 92,
+    baseDamage: 96,
     tierDamageMult: [1, 1.35, 1.8],
     baseMag: 6,
     tierMagBonus: [0, 2, 4],
     pellets: 1,
     spreadRad: 0.006,
     range: 68,
-    knockback: 7.5,
-    recoilPitch: 0.055,
-    recoilYaw: 0.016,
+    knockback: 8.0,
+    recoilPitch: 0.052,
+    recoilYaw: 0.015,
     auto: true,
   },
   shotgun: {
     id: 'shotgun',
     name: '12G Drum Shotgun',
-    fireInterval: 0.64,
+    fireInterval: 0.62,
     reloadTime: 1.95,
-    baseDamage: 18,
+    baseDamage: 19,
     tierDamageMult: [1, 1.35, 1.75],
     baseMag: 8,
     tierMagBonus: [0, 2, 4],
     pellets: 7,
-    spreadRad: 0.075,
+    spreadRad: 0.072,
     range: 34,
-    knockback: 9.0,
-    recoilPitch: 0.085,
-    recoilYaw: 0.025,
+    knockback: 9.5,
+    recoilPitch: 0.082,
+    recoilYaw: 0.022,
     auto: false,
   },
 };
@@ -126,11 +126,19 @@ export interface LaserTargetInfo {
   zombieId: string | null;
 }
 
-interface TracerFX {
-  line: THREE.Line;
-  mat: THREE.LineBasicMaterial;
+interface TracerBoltFX {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
   life: number;
   maxLife: number;
+}
+
+interface ShockwaveFX {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+  maxScale: number;
 }
 
 interface SawProjectile {
@@ -158,6 +166,25 @@ const SPRINT_SPEED = 9.4;
 const JUMP_VELOCITY = 7.4;
 const WINCH_ZIP_DURATION = 0.55;
 
+function createContactShadowTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+    grad.addColorStop(0, 'rgba(0, 0, 0, 0.58)');
+    grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.25)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class PlayerController {
   readonly mesh: THREE.Group;
 
@@ -167,7 +194,7 @@ export class PlayerController {
   private readonly sound: ISoundEngine;
   private readonly domElement: HTMLElement;
 
-  // Articulated rig references
+  // Articulated sculpted rig references
   private readonly bodyPivot: THREE.Group;
   private readonly headGroup: THREE.Group;
   private readonly leftArm: THREE.Group;
@@ -180,6 +207,7 @@ export class PlayerController {
   private readonly sawLauncherDisc: THREE.Mesh;
   private readonly muzzleLight: THREE.PointLight;
   private readonly muzzleAnchor: THREE.Object3D;
+  private readonly contactShadowTex: THREE.CanvasTexture;
 
   // Laser designator
   private readonly laserBeam: THREE.Mesh;
@@ -191,9 +219,12 @@ export class PlayerController {
   };
 
   // FX pools
-  private readonly tracers: TracerFX[] = [];
+  private readonly tracers: TracerBoltFX[] = [];
+  private readonly shockwaves: ShockwaveFX[] = [];
   private readonly sawProjectiles: SawProjectile[] = [];
   private readonly sparks: SparkParticle[] = [];
+  private readonly tracerGeo: THREE.CylinderGeometry;
+  private readonly shockGeo: THREE.RingGeometry;
   private readonly sparkGeo: THREE.BoxGeometry;
   private readonly sparkOrangeMat: THREE.MeshBasicMaterial;
   private readonly sparkYellowMat: THREE.MeshBasicMaterial;
@@ -205,11 +236,14 @@ export class PlayerController {
   private readonly position = new THREE.Vector3(0.4, FLOOR_HEIGHTS[1], 3.4);
   private readonly velocity = new THREE.Vector3();
   private floor: FloorIndex = 1;
-  private yaw = Math.PI; // Facing North (-Z) toward murder-hole/printer sightline
+  private yaw = Math.PI;
   private pitch = -0.18;
   private grounded = true;
   private walkPhase = 0;
   private hurtFlashTimer = 0;
+  private damageFlash = 0;
+  private pendingHitMarker: 'none' | 'hit' | 'crit' | 'kill' = 'none';
+  private hitMarkerTimer = 0;
 
   // Camera smoothing
   private readonly camCurrentPos = new THREE.Vector3(0.4, 6.8, 7.6);
@@ -288,10 +322,32 @@ export class PlayerController {
     this.sound = sound;
     this.domElement = domElement;
 
+    this.contactShadowTex = createContactShadowTexture();
+    this.tracerGeo = new THREE.CylinderGeometry(0.022, 0.036, 1, 6, 1, false);
+    this.tracerGeo.rotateX(Math.PI / 2);
+    this.shockGeo = new THREE.RingGeometry(0.18, 0.34, 24);
+    this.sparkGeo = new THREE.BoxGeometry(0.075, 0.075, 0.075);
+    this.sparkOrangeMat = new THREE.MeshBasicMaterial({ color: 0xff8a2b, toneMapped: false });
+    this.sparkYellowMat = new THREE.MeshBasicMaterial({ color: 0xffe875, toneMapped: false });
+    this.sparkRedMat = new THREE.MeshBasicMaterial({ color: 0xff4040, toneMapped: false });
+
     this.mesh = new THREE.Group();
     this.mesh.name = 'player-engineer';
     this.bodyPivot = new THREE.Group();
     this.mesh.add(this.bodyPivot);
+
+    // Grounded soft contact shadow under boots
+    const shadowDisc = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.35, 1.35).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({
+        map: this.contactShadowTex,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.72,
+      })
+    );
+    shadowDisc.position.y = 0.025;
+    this.mesh.add(shadowDisc);
 
     const rig = this.buildEngineerRig();
     this.headGroup = rig.headGroup;
@@ -302,7 +358,6 @@ export class PlayerController {
     this.weaponMount = rig.weaponMount;
     this.batteryLedMat = rig.batteryLedMat;
 
-    // Build all 3 weapon meshes + kit case
     const bullpup = this.buildBullpupMesh();
     const saw = this.buildSawLauncherMesh();
     const shotgun = this.buildShotgunMesh();
@@ -323,65 +378,61 @@ export class PlayerController {
     this.heldMeshes.bullpup.visible = true;
 
     this.muzzleAnchor = new THREE.Object3D();
-    this.muzzleAnchor.position.set(0, 0.06, -0.68);
+    this.muzzleAnchor.position.set(0, 0.05, -0.72);
     this.weaponMount.add(this.muzzleAnchor);
 
-    this.muzzleLight = new THREE.PointLight(0xffb347, 0, 9, 2);
+    this.muzzleLight = new THREE.PointLight(0xffb84d, 0, 11, 2);
     this.muzzleAnchor.add(this.muzzleLight);
 
-    // Cyan Laser Target Designator beam
-    const laserGeo = new THREE.CylinderGeometry(0.014, 0.014, 1, 6, 1, true);
+    // Cyan Laser Target Designator beam (HDR bloomed)
+    const laserGeo = new THREE.CylinderGeometry(0.015, 0.015, 1, 6, 1, true);
     laserGeo.translate(0, 0.5, 0);
     laserGeo.rotateX(Math.PI / 2);
     const laserMat = new THREE.MeshBasicMaterial({
-      color: 0x38e4ff,
+      color: 0x3ce8ff,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.85,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      toneMapped: false,
     });
     this.laserBeam = new THREE.Mesh(laserGeo, laserMat);
     this.laserBeam.visible = false;
     this.laserBeam.frustumCulled = false;
     this.scene.add(this.laserBeam);
 
-    const dotGeo = new THREE.SphereGeometry(0.09, 10, 10);
+    const dotGeo = new THREE.SphereGeometry(0.095, 12, 12);
     const dotMat = new THREE.MeshBasicMaterial({
-      color: 0x6ff5ff,
+      color: 0x8efaff,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.98,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      toneMapped: false,
     });
     this.laserDot = new THREE.Mesh(dotGeo, dotMat);
     this.laserDot.visible = false;
     this.scene.add(this.laserDot);
 
     // Winch energy halo during vertical zip
-    const ringGeo = new THREE.TorusGeometry(0.75, 0.045, 8, 24);
+    const ringGeo = new THREE.TorusGeometry(0.76, 0.05, 8, 28);
     ringGeo.rotateX(Math.PI / 2);
     this.winchRingMat = new THREE.MeshBasicMaterial({
-      color: 0xffc83d,
+      color: 0xffd045,
       transparent: true,
       opacity: 0,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      toneMapped: false,
     });
     this.winchRing = new THREE.Mesh(ringGeo, this.winchRingMat);
     this.winchRing.position.y = 1.0;
     this.mesh.add(this.winchRing);
 
-    // Spark FX shared resources
-    this.sparkGeo = new THREE.BoxGeometry(0.07, 0.07, 0.07);
-    this.sparkOrangeMat = new THREE.MeshBasicMaterial({ color: 0xff7b29 });
-    this.sparkYellowMat = new THREE.MeshBasicMaterial({ color: 0xffe066 });
-    this.sparkRedMat = new THREE.MeshBasicMaterial({ color: 0xff3b3b });
-
     this.mesh.position.copy(this.position);
     this.mesh.rotation.y = this.yaw;
     this.scene.add(this.mesh);
 
-    // Bind events
     this.onKeyDownBound = this.handleKeyDown.bind(this);
     this.onKeyUpBound = this.handleKeyUp.bind(this);
     this.onMouseMoveBound = this.handleMouseMove.bind(this);
@@ -406,115 +457,145 @@ export class PlayerController {
 
   private buildEngineerRig() {
     const jacketMat = new THREE.MeshStandardMaterial({
-      color: 0x262e38,
-      roughness: 0.78,
-      metalness: 0.16,
+      color: 0x26313d,
+      roughness: 0.72,
+      metalness: 0.2,
     });
     const pantsMat = new THREE.MeshStandardMaterial({
-      color: 0x1e2329,
-      roughness: 0.88,
-      metalness: 0.08,
+      color: 0x1b2128,
+      roughness: 0.84,
+      metalness: 0.1,
     });
     const bootMat = new THREE.MeshStandardMaterial({
-      color: 0x121518,
-      roughness: 0.75,
-      metalness: 0.25,
+      color: 0x101418,
+      roughness: 0.65,
+      metalness: 0.35,
     });
     const skinMat = new THREE.MeshStandardMaterial({
       color: 0xc99c7a,
-      roughness: 0.72,
+      roughness: 0.7,
     });
     const visorMat = new THREE.MeshBasicMaterial({
-      color: 0x38d4ff,
+      color: 0x45ebff,
+      toneMapped: false,
     });
     const spoolMat = new THREE.MeshStandardMaterial({
-      color: 0xf97316,
-      emissive: 0x6b2804,
-      emissiveIntensity: 0.35,
-      roughness: 0.38,
-      metalness: 0.1,
+      color: 0xff7315,
+      emissive: 0xff5a00,
+      emissiveIntensity: 0.55,
+      roughness: 0.32,
+      metalness: 0.18,
     });
     const batteryLedMat = new THREE.MeshBasicMaterial({
-      color: 0x3ef0ff,
+      color: 0x4cf4ff,
+      toneMapped: false,
     });
 
-    // Legs
-    const leftLeg = new THREE.Group();
-    leftLeg.position.set(-0.15, 0.88, 0);
-    const leftThigh = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.72, 0.22), pantsMat);
-    leftThigh.position.y = -0.36;
-    leftThigh.castShadow = true;
-    const leftBoot = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.2, 0.3), bootMat);
-    leftBoot.position.set(0, -0.78, -0.04);
-    leftBoot.castShadow = true;
-    leftLeg.add(leftThigh, leftBoot);
-    this.bodyPivot.add(leftLeg);
-
-    const rightLeg = new THREE.Group();
-    rightLeg.position.set(0.15, 0.88, 0);
-    const rightThigh = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.72, 0.22), pantsMat);
-    rightThigh.position.y = -0.36;
-    rightThigh.castShadow = true;
-    const rightBoot = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.2, 0.3), bootMat);
-    rightBoot.position.set(0, -0.78, -0.04);
-    rightBoot.castShadow = true;
-    rightLeg.add(rightThigh, rightBoot);
-    this.bodyPivot.add(rightLeg);
-
-    // Torso
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.64, 0.32), jacketMat);
-    torso.position.set(0, 1.2, 0);
-    torso.castShadow = true;
-    torso.receiveShadow = true;
-    this.bodyPivot.add(torso);
-
-    // Hazard-orange tactical shoulder pads & chest harness
-    const padGeo = new THREE.BoxGeometry(0.18, 0.14, 0.34);
-    const leftPad = new THREE.Mesh(padGeo, this.materials.hazardOrange);
-    leftPad.position.set(-0.33, 1.46, 0);
-    leftPad.castShadow = true;
-    const rightPad = new THREE.Mesh(padGeo, this.materials.hazardOrange);
-    rightPad.position.set(0.33, 1.46, 0);
-    rightPad.castShadow = true;
-    this.bodyPivot.add(leftPad, rightPad);
-
-    const belt = new THREE.Mesh(
-      new THREE.BoxGeometry(0.59, 0.11, 0.36),
-      this.materials.darkPolymer
-    );
-    belt.position.set(0, 0.91, 0);
-    this.bodyPivot.add(belt);
-
-    const harness = new THREE.Mesh(
-      new THREE.BoxGeometry(0.46, 0.36, 0.34),
-      this.materials.darkPolymer
-    );
-    harness.position.set(0, 1.23, 0);
-    this.bodyPivot.add(harness);
-
-    // Small orange belt pouches
-    for (const sx of [-0.26, 0.26]) {
-      const pouch = new THREE.Mesh(
-        new THREE.BoxGeometry(0.11, 0.14, 0.16),
+    // Sculpted Capsule legs with knee pads & armored boots
+    const buildLeg = (side: -1 | 1) => {
+      const leg = new THREE.Group();
+      leg.position.set(side * 0.16, 0.88, 0);
+      const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.095, 0.28, 6, 10), pantsMat);
+      thigh.position.y = -0.2;
+      thigh.castShadow = true;
+      const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.28, 6, 10), pantsMat);
+      shin.position.y = -0.56;
+      shin.castShadow = true;
+      const kneepad = new THREE.Mesh(
+        new THREE.BoxGeometry(0.14, 0.13, 0.08),
+        this.materials.darkPolymer
+      );
+      kneepad.position.set(0, -0.39, -0.09);
+      const kneeTrim = new THREE.Mesh(
+        new THREE.BoxGeometry(0.12, 0.03, 0.09),
         this.materials.hazardOrange
       );
-      pouch.position.set(sx, 0.91, -0.14);
+      kneeTrim.position.set(0, -0.39, -0.095);
+      const boot = new THREE.Mesh(new THREE.CapsuleGeometry(0.092, 0.14, 6, 10), bootMat);
+      boot.rotation.x = Math.PI / 2;
+      boot.position.set(0, -0.78, -0.04);
+      boot.castShadow = true;
+      leg.add(thigh, shin, kneepad, kneeTrim, boot);
+      this.bodyPivot.add(leg);
+      return leg;
+    };
+    const leftLeg = buildLeg(-1);
+    const rightLeg = buildLeg(1);
+
+    // Sculpted torso: core capsule + beveled chest armor plates + collar
+    const torsoCore = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.34, 8, 12), jacketMat);
+    torsoCore.scale.set(1.12, 1.0, 0.72);
+    torsoCore.position.set(0, 1.2, 0);
+    torsoCore.castShadow = true;
+    torsoCore.receiveShadow = true;
+    this.bodyPivot.add(torsoCore);
+
+    const chestPlate = new THREE.Mesh(
+      new THREE.BoxGeometry(0.46, 0.34, 0.22),
+      this.materials.darkPolymer
+    );
+    chestPlate.position.set(0, 1.27, -0.07);
+    chestPlate.castShadow = true;
+    const chestAccent = new THREE.Mesh(
+      new THREE.BoxGeometry(0.32, 0.06, 0.235),
+      this.materials.hazardOrange
+    );
+    chestAccent.position.set(0, 1.38, -0.07);
+    const collar = new THREE.Mesh(
+      new THREE.TorusGeometry(0.17, 0.045, 8, 16).rotateX(Math.PI / 2),
+      this.materials.darkPolymer
+    );
+    collar.position.set(0, 1.54, 0);
+    this.bodyPivot.add(chestPlate, chestAccent, collar);
+
+    // Sculpted curved shoulder pauldrons with orange ribs
+    for (const sx of [-1, 1]) {
+      const pauldron = new THREE.Mesh(
+        new THREE.SphereGeometry(0.145, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.62),
+        this.materials.hazardOrange
+      );
+      pauldron.position.set(sx * 0.32, 1.44, 0);
+      pauldron.rotation.z = sx * -0.42;
+      pauldron.castShadow = true;
+      const trim = new THREE.Mesh(
+        new THREE.TorusGeometry(0.135, 0.02, 6, 14),
+        this.materials.darkPolymer
+      );
+      trim.position.set(sx * 0.34, 1.41, 0);
+      trim.rotation.set(Math.PI / 2, sx * -0.42, 0);
+      this.bodyPivot.add(pauldron, trim);
+    }
+
+    // Utility belt with tactical pouches
+    const belt = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.275, 0.28, 0.1, 16),
+      this.materials.darkPolymer
+    );
+    belt.scale.set(1.06, 1, 0.72);
+    belt.position.set(0, 0.91, 0);
+    this.bodyPivot.add(belt);
+    for (const sx of [-0.26, 0.26]) {
+      const pouch = new THREE.Mesh(
+        new THREE.BoxGeometry(0.1, 0.13, 0.14),
+        this.materials.hazardOrange
+      );
+      pouch.position.set(sx, 0.91, -0.1);
       this.bodyPivot.add(pouch);
     }
 
-    // SIGNATURE BACKPACK: Twin Hazard-Orange 3D-Printer Filament Spools + Cyan Battery Strip
+    // SIGNATURE BACKPACK: Twin Hazard-Orange 3D-Printer Filament Spools + curved TubeGeometry feed tubes
     const backpack = new THREE.Group();
-    backpack.position.set(0, 1.24, 0.26);
+    backpack.position.set(0, 1.24, 0.24);
     const packChassis = new THREE.Mesh(
-      new THREE.BoxGeometry(0.48, 0.56, 0.22),
+      new THREE.BoxGeometry(0.48, 0.56, 0.2),
       this.materials.darkPolymer
     );
     packChassis.castShadow = true;
     backpack.add(packChassis);
 
-    const spoolFlangeGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.03, 16);
+    const spoolFlangeGeo = new THREE.CylinderGeometry(0.165, 0.165, 0.028, 20);
     spoolFlangeGeo.rotateX(Math.PI / 2);
-    const spoolCoreGeo = new THREE.CylinderGeometry(0.135, 0.135, 0.11, 16);
+    const spoolCoreGeo = new THREE.CylinderGeometry(0.142, 0.142, 0.115, 20);
     spoolCoreGeo.rotateX(Math.PI / 2);
 
     for (const sx of [-0.17, 0.17]) {
@@ -527,92 +608,106 @@ export class PlayerController {
       const filamentRing = new THREE.Mesh(spoolCoreGeo, spoolMat);
       filamentRing.castShadow = true;
       const hub = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.05, 0.05, 0.16, 12).rotateX(Math.PI / 2),
+        new THREE.CylinderGeometry(0.055, 0.055, 0.16, 12).rotateX(Math.PI / 2),
         this.materials.scrapMetal
       );
-      spoolGroup.add(backFlange, frontFlange, filamentRing, hub);
+      // Glowing filament rim band
+      const glowBand = new THREE.Mesh(
+        new THREE.TorusGeometry(0.144, 0.01, 6, 20),
+        new THREE.MeshBasicMaterial({ color: 0xff8c2b, toneMapped: false })
+      );
+      spoolGroup.add(backFlange, frontFlange, filamentRing, hub, glowBand);
       backpack.add(spoolGroup);
     }
 
-    // Glowing Cyan Battery LED strip down the center of the pack
+    // Glowing HDR Cyan Battery LED strip down the center of the pack
     const ledHousing = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.42, 0.04),
+      new THREE.BoxGeometry(0.085, 0.44, 0.04),
       this.materials.concrete
     );
-    ledHousing.position.set(0, -0.04, 0.13);
+    ledHousing.position.set(0, -0.04, 0.125);
     const ledStrip = new THREE.Mesh(
-      new THREE.BoxGeometry(0.045, 0.36, 0.03),
+      new THREE.BoxGeometry(0.048, 0.37, 0.03),
       batteryLedMat
     );
-    ledStrip.position.set(0, -0.04, 0.15);
+    ledStrip.position.set(0, -0.04, 0.145);
     backpack.add(ledHousing, ledStrip);
 
-    // Mini coiled orange feed tube arcing over right shoulder
-    const tube = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.022, 0.022, 0.32, 8),
-      spoolMat
-    );
-    tube.position.set(0.24, 0.28, -0.06);
-    tube.rotation.x = 0.55;
-    backpack.add(tube);
-
+    // Curved PTFE orange filament feed tubes arcing gracefully over shoulders
+    for (const sx of [-1, 1]) {
+      const tubeCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(sx * 0.19, 0.22, 0.12),
+        new THREE.Vector3(sx * 0.28, 0.36, -0.02),
+        new THREE.Vector3(sx * 0.26, 0.2, -0.22),
+      ]);
+      const tube = new THREE.Mesh(
+        new THREE.TubeGeometry(tubeCurve, 12, 0.019, 6, false),
+        spoolMat
+      );
+      backpack.add(tube);
+    }
     this.bodyPivot.add(backpack);
 
-    // Head & Tactical Helmet with Cyan Visor Light
+    // Sculpted Head & Rounded Tactical Helmet with Curved HDR Cyan Visor
     const headGroup = new THREE.Group();
     headGroup.position.set(0, 1.56, 0);
-    const face = new THREE.Mesh(new THREE.BoxGeometry(0.29, 0.28, 0.29), skinMat);
+    const face = new THREE.Mesh(new THREE.SphereGeometry(0.155, 14, 12), skinMat);
     face.position.y = 0.16;
+    face.scale.set(0.95, 1.06, 1.02);
     face.castShadow = true;
 
     const helmet = new THREE.Mesh(
-      new THREE.BoxGeometry(0.35, 0.22, 0.36),
+      new THREE.SphereGeometry(0.185, 16, 14, 0, Math.PI * 2, 0, Math.PI * 0.62),
       this.materials.darkPolymer
     );
-    helmet.position.set(0, 0.25, 0.01);
+    helmet.position.set(0, 0.19, 0.01);
+    helmet.scale.set(1.02, 1.05, 1.1);
     helmet.castShadow = true;
 
-    const helmetStripe = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.04, 0.37),
+    const helmetCrest = new THREE.Mesh(
+      new THREE.BoxGeometry(0.065, 0.036, 0.31),
       this.materials.hazardOrange
     );
-    helmetStripe.position.set(0, 0.36, 0.01);
+    helmetCrest.position.set(0, 0.36, 0.01);
 
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.065, 0.05), visorMat);
-    visor.position.set(0, 0.19, -0.155);
+    // Curved wrap-around HDR cyan visor
+    const visor = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.165, 0.16, 0.062, 16, 1, true, Math.PI * 0.72, Math.PI * 0.56),
+      visorMat
+    );
+    visor.position.set(0, 0.19, -0.008);
 
     const headlamp = new THREE.Mesh(
-      new THREE.BoxGeometry(0.09, 0.06, 0.06),
-      new THREE.MeshBasicMaterial({ color: 0xeefbff })
+      new THREE.CylinderGeometry(0.036, 0.04, 0.045, 10).rotateX(Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xefffff, toneMapped: false })
     );
-    headlamp.position.set(0, 0.3, -0.19);
+    headlamp.position.set(0, 0.3, -0.185);
 
-    headGroup.add(face, helmet, helmetStripe, visor, headlamp);
+    headGroup.add(face, helmet, helmetCrest, visor, headlamp);
     this.bodyPivot.add(headGroup);
 
-    // Arms
+    // Sculpted Capsule Arms
     const leftArm = new THREE.Group();
-    leftArm.position.set(-0.37, 1.44, 0);
-    const lSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.54, 0.17), jacketMat);
-    lSleeve.position.set(0, -0.22, -0.12);
+    leftArm.position.set(-0.36, 1.42, 0);
+    const lSleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.072, 0.38, 6, 10), jacketMat);
+    lSleeve.position.set(0, -0.2, -0.12);
     lSleeve.rotation.x = Math.PI * 0.34;
     lSleeve.castShadow = true;
-    const lGlove = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.13, 0.15), this.materials.hazardOrange);
-    lGlove.position.set(0, -0.32, -0.38);
+    const lGlove = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 8), this.materials.hazardOrange);
+    lGlove.position.set(0, -0.31, -0.35);
     leftArm.add(lSleeve, lGlove);
     this.bodyPivot.add(leftArm);
 
     const rightArm = new THREE.Group();
-    rightArm.position.set(0.37, 1.44, 0);
-    const rSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.54, 0.17), jacketMat);
-    rSleeve.position.set(0, -0.2, -0.18);
+    rightArm.position.set(0.36, 1.42, 0);
+    const rSleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.072, 0.38, 6, 10), jacketMat);
+    rSleeve.position.set(0, -0.18, -0.18);
     rSleeve.rotation.x = Math.PI * 0.42;
     rSleeve.castShadow = true;
-    const rGlove = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.13, 0.15), this.materials.hazardOrange);
-    rGlove.position.set(0, -0.24, -0.44);
+    const rGlove = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 8), this.materials.hazardOrange);
+    rGlove.position.set(0, -0.23, -0.43);
     rightArm.add(rSleeve, rGlove);
 
-    // Weapon mount attached to right arm
     const weaponMount = new THREE.Group();
     weaponMount.position.set(0.02, -0.2, -0.52);
     rightArm.add(weaponMount);
@@ -623,39 +718,39 @@ export class PlayerController {
 
   private buildBullpupMesh(): THREE.Group {
     const g = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 0.66), this.materials.darkPolymer);
-    body.castShadow = true;
-    const orangeAccent = new THREE.Mesh(
-      new THREE.BoxGeometry(0.11, 0.06, 0.34),
-      this.materials.hazardOrange
-    );
-    orangeAccent.position.set(0, 0.04, 0.02);
+    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.145, 0.64), this.materials.darkPolymer);
+    receiver.castShadow = true;
+    const shroud = new THREE.Mesh(new THREE.BoxGeometry(0.108, 0.055, 0.36), this.materials.hazardOrange);
+    shroud.position.set(0, 0.04, 0.02);
+    // Fluted barrel + ribbed suppressor
     const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.024, 0.024, 0.36, 10).rotateX(Math.PI / 2),
+      new THREE.CylinderGeometry(0.022, 0.026, 0.38, 12).rotateX(Math.PI / 2),
       this.materials.scrapMetal
     );
-    barrel.position.set(0, 0.03, -0.42);
+    barrel.position.set(0, 0.03, -0.43);
     const suppressor = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.036, 0.036, 0.16, 10).rotateX(Math.PI / 2),
+      new THREE.CylinderGeometry(0.036, 0.036, 0.18, 12).rotateX(Math.PI / 2),
       this.materials.darkPolymer
     );
-    suppressor.position.set(0, 0.03, -0.54);
-    const optic = new THREE.Mesh(
-      new THREE.BoxGeometry(0.06, 0.06, 0.12),
-      this.materials.darkPolymer
-    );
+    suppressor.position.set(0, 0.03, -0.56);
+    for (let i = 0; i < 3; i++) {
+      const rib = new THREE.Mesh(
+        new THREE.TorusGeometry(0.039, 0.006, 6, 12),
+        this.materials.hazardOrange
+      );
+      rib.position.set(0, 0.03, -0.5 - i * 0.05);
+      g.add(rib);
+    }
+    const optic = new THREE.Mesh(new THREE.BoxGeometry(0.064, 0.062, 0.13), this.materials.darkPolymer);
     optic.position.set(0, 0.11, -0.05);
     const lens = new THREE.Mesh(
-      new THREE.BoxGeometry(0.045, 0.04, 0.015),
-      new THREE.MeshBasicMaterial({ color: 0x38d4ff })
+      new THREE.BoxGeometry(0.048, 0.042, 0.015),
+      new THREE.MeshBasicMaterial({ color: 0x45ebff, toneMapped: false })
     );
-    lens.position.set(0, 0.11, -0.11);
-    const mag = new THREE.Mesh(
-      new THREE.BoxGeometry(0.07, 0.2, 0.1),
-      this.materials.hazardOrange
-    );
-    mag.position.set(0, -0.12, 0.18);
-    g.add(body, orangeAccent, barrel, suppressor, optic, lens, mag);
+    lens.position.set(0, 0.11, -0.116);
+    const mag = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.21, 0.1), this.materials.hazardOrange);
+    mag.position.set(0, -0.12, 0.19);
+    g.add(receiver, shroud, barrel, suppressor, optic, lens, mag);
     return g;
   }
 
@@ -664,32 +759,53 @@ export class PlayerController {
     const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.18, 0.72), this.materials.darkPolymer);
     chassis.castShadow = true;
     const copperMat = new THREE.MeshStandardMaterial({
-      color: 0xd97736,
-      metalness: 0.78,
-      roughness: 0.32,
+      color: 0xd97a38,
+      metalness: 0.85,
+      roughness: 0.28,
     });
-    for (const sx of [-0.09, 0.09]) {
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.05, 0.56), this.materials.scrapMetal);
-      rail.position.set(sx, 0.02, -0.28);
+    for (const sx of [-0.095, 0.095]) {
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.05, 0.58), this.materials.scrapMetal);
+      rail.position.set(sx, 0.02, -0.29);
       const coil = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.04, 0.04, 0.16, 10).rotateX(Math.PI / 2),
+        new THREE.CylinderGeometry(0.044, 0.044, 0.18, 12).rotateX(Math.PI / 2),
         copperMat
       );
-      coil.position.set(sx, 0.05, -0.12);
-      g.add(rail, coil);
+      coil.position.set(sx, 0.055, -0.12);
+      const coilGlow = new THREE.Mesh(
+        new THREE.TorusGeometry(0.048, 0.008, 6, 12),
+        new THREE.MeshBasicMaterial({ color: 0xffa638, toneMapped: false })
+      );
+      coilGlow.position.set(sx, 0.055, -0.18);
+      g.add(rail, coil, coilGlow);
     }
-    const disc = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.18, 0.18, 0.022, 16),
-      this.materials.hazardOrange
+    // Pressure dial
+    const dial = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.045, 0.045, 0.025, 12).rotateZ(Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x3ce8ff, toneMapped: false })
     );
-    disc.position.set(0, 0.02, -0.44);
-    const hub = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.06, 0.03, 10),
+    dial.position.set(-0.09, 0.08, 0.12);
+
+    // Toothed spinning saw disc
+    const discGroup = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.185, 0.185, 0.02, 18),
       this.materials.scrapMetal
     );
-    disc.add(hub);
-    g.add(chassis, disc);
-    return { group: g, disc };
+    discGroup.position.set(0, 0.02, -0.45);
+    const toothGeo = new THREE.BoxGeometry(0.055, 0.022, 0.03);
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const tooth = new THREE.Mesh(toothGeo, this.materials.hazardOrange);
+      tooth.position.set(Math.cos(a) * 0.195, 0, Math.sin(a) * 0.195);
+      tooth.rotation.y = -a + 0.3;
+      discGroup.add(tooth);
+    }
+    const hub = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.06, 0.06, 0.03, 10),
+      this.materials.hazardOrange
+    );
+    discGroup.add(hub);
+    g.add(chassis, dial, discGroup);
+    return { group: g, disc: discGroup };
   }
 
   private buildShotgunMesh(): THREE.Group {
@@ -697,21 +813,28 @@ export class PlayerController {
     const body = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.17, 0.62), this.materials.darkPolymer);
     body.castShadow = true;
     const shroud = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.048, 0.048, 0.42, 10).rotateX(Math.PI / 2),
+      new THREE.CylinderGeometry(0.05, 0.05, 0.44, 12).rotateX(Math.PI / 2),
       this.materials.scrapMetal
     );
-    shroud.position.set(0, 0.04, -0.38);
+    shroud.position.set(0, 0.04, -0.39);
+    const muzzleRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.054, 0.01, 6, 12),
+      this.materials.hazardOrange
+    );
+    muzzleRing.position.set(0, 0.04, -0.58);
     const drum = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.11, 0.11, 0.13, 14).rotateX(Math.PI / 2),
+      new THREE.CylinderGeometry(0.115, 0.115, 0.135, 16).rotateX(Math.PI / 2),
       this.materials.hazardOrange
     );
     drum.position.set(0, -0.11, -0.05);
-    const pump = new THREE.Mesh(
-      new THREE.BoxGeometry(0.11, 0.09, 0.2),
-      this.materials.hazardOrange
+    const drumCap = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.06, 0.06, 0.15, 12).rotateX(Math.PI / 2),
+      this.materials.darkPolymer
     );
-    pump.position.set(0, -0.04, -0.32);
-    g.add(body, shroud, drum, pump);
+    drumCap.position.set(0, -0.11, -0.05);
+    const pump = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.09, 0.2), this.materials.hazardOrange);
+    pump.position.set(0, -0.04, -0.33);
+    g.add(body, shroud, muzzleRing, drum, drumCap, pump);
     return g;
   }
 
@@ -725,8 +848,8 @@ export class PlayerController {
     const handle = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.04, 0.04), this.materials.scrapMetal);
     handle.position.y = 0.16;
     const latch = new THREE.Mesh(
-      new THREE.BoxGeometry(0.28, 0.04, 0.03),
-      new THREE.MeshBasicMaterial({ color: 0x38d4ff })
+      new THREE.BoxGeometry(0.28, 0.042, 0.03),
+      new THREE.MeshBasicMaterial({ color: 0x45ebff, toneMapped: false })
     );
     latch.position.set(0, 0.02, -0.16);
     g.add(box, frame, handle, latch);
@@ -768,21 +891,22 @@ export class PlayerController {
 
     if (e.button === 0) {
       this.mouseLeftDown = true;
+      // ALWAYS queue triggerJustPressed immediately on first click — never swallow!
       this.triggerJustPressed = true;
-      // Start drag-aim fallback when pointer lock isn't active
-      if (!this.pointerLocked) {
+
+      if (!this.pointerLocked && !this.isEngineerMode()) {
         this.dragAimActive = true;
-        // Attempt pointer lock gracefully (won't crash headless browsers)
         if (document.pointerLockElement !== this.domElement && this.domElement.requestPointerLock) {
           try {
             const p = this.domElement.requestPointerLock() as unknown as Promise<void> | undefined;
-            if (p && typeof p.catch === 'function') {
-              p.catch(() => {});
-            }
+            if (p && typeof p.catch === 'function') p.catch(() => {});
           } catch {
             // Silently fall back to drag-aim
           }
         }
+      } else if (!this.pointerLocked && this.isEngineerMode()) {
+        // Still allow smooth drag-aim in Engineer mode without hijacking the click
+        this.dragAimActive = true;
       }
     } else if (e.button === 2) {
       this.mouseRightDown = true;
@@ -831,7 +955,7 @@ export class PlayerController {
     } else if (r < 0.55) {
       this.batteryLedMat.color.setHex(0xffb838);
     } else {
-      this.batteryLedMat.color.setHex(0x3ef0ff);
+      this.batteryLedMat.color.setHex(0x4cf4ff);
     }
   }
 
@@ -882,6 +1006,19 @@ export class PlayerController {
     const val = this.triggerJustPressed;
     this.triggerJustPressed = false;
     return val;
+  }
+
+  consumeHitMarker(): 'none' | 'hit' | 'crit' | 'kill' {
+    if (this.pendingHitMarker !== 'none') {
+      const val = this.pendingHitMarker;
+      this.pendingHitMarker = 'none';
+      return val;
+    }
+    return this.hitMarkerTimer > 0 ? 'hit' : 'none';
+  }
+
+  getDamageFlash(): number {
+    return this.damageFlash;
   }
 
   isPointerLocked(): boolean {
@@ -956,7 +1093,6 @@ export class PlayerController {
     this.winchZipTimer = 0;
     this.winchTargetFloor = floor;
     this.winchStart.copy(this.position);
-    // Land safely next to the winch cable (clear of murder-hole edge)
     this.winchEnd.set(world.winchXZ.x + 1.05, FLOOR_HEIGHTS[floor], world.winchXZ.z + 0.55);
     this.velocity.set(0, 0, 0);
     this.grounded = true;
@@ -968,6 +1104,7 @@ export class PlayerController {
     if (amount <= 0 || this.hp <= 0) return;
     this.hp = Math.max(0, this.hp - amount);
     this.hurtFlashTimer = 0.25;
+    this.damageFlash = Math.min(1, this.damageFlash + Math.max(0.45, amount / 26));
     this.cameraShake = Math.max(this.cameraShake, 0.24);
     this.sound.playPlayerHurt();
   }
@@ -1001,6 +1138,9 @@ export class PlayerController {
     this.recoilPitchOffset = 0;
     this.recoilYawOffset = 0;
     this.cameraShake = 0;
+    this.damageFlash = 0;
+    this.pendingHitMarker = 'none';
+    this.hitMarkerTimer = 0;
     this.weaponTiers = { bullpup: 1, sawlauncher: 1, shotgun: 1 };
     this.ammo = {
       bullpup: WEAPON_SPECS.bullpup.baseMag,
@@ -1012,7 +1152,6 @@ export class PlayerController {
 
     this.mesh.position.copy(this.position);
     this.mesh.rotation.y = this.yaw;
-    // Snap camera immediately
     this.camCurrentPos.set(
       this.position.x + Math.sin(this.yaw) * 4.2,
       this.position.y + 2.2,
@@ -1025,11 +1164,16 @@ export class PlayerController {
 
   private clearFX(): void {
     for (const t of this.tracers) {
-      this.scene.remove(t.line);
-      t.line.geometry.dispose();
+      this.scene.remove(t.mesh);
       t.mat.dispose();
     }
     this.tracers.length = 0;
+
+    for (const sw of this.shockwaves) {
+      this.scene.remove(sw.mesh);
+      sw.mat.dispose();
+    }
+    this.shockwaves.length = 0;
 
     for (const s of this.sawProjectiles) {
       this.scene.remove(s.mesh);
@@ -1043,6 +1187,15 @@ export class PlayerController {
 
     this.laserBeam.visible = false;
     this.laserDot.visible = false;
+  }
+
+  private recordHitMarker(killed: boolean, isHeadshot: boolean): void {
+    const rank = { none: 0, hit: 1, crit: 2, kill: 3 };
+    const next: 'hit' | 'crit' | 'kill' = killed ? 'kill' : isHeadshot ? 'crit' : 'hit';
+    if (rank[next] >= rank[this.pendingHitMarker]) {
+      this.pendingHitMarker = next;
+    }
+    this.hitMarkerTimer = 0.08;
   }
 
   tryFire(
@@ -1069,9 +1222,8 @@ export class PlayerController {
     this.fireCooldown = spec.fireInterval;
     this.sound.playGunshot(this.activeWeapon);
 
-    // Muzzle flash & recoil
-    this.muzzleFlashTimer = 0.055;
-    this.muzzleLight.intensity = this.activeWeapon === 'shotgun' ? 8.5 : 4.5;
+    this.muzzleFlashTimer = 0.065;
+    this.muzzleLight.intensity = this.activeWeapon === 'shotgun' ? 11 : 6;
     this.recoilPitchOffset += spec.recoilPitch;
     this.recoilYawOffset += (Math.random() - 0.5) * spec.recoilYaw;
     this.armRecoilOffset = this.activeWeapon === 'shotgun' ? 0.16 : 0.09;
@@ -1083,7 +1235,6 @@ export class PlayerController {
     const muzzleWorld = new THREE.Vector3();
     this.muzzleAnchor.getWorldPosition(muzzleWorld);
 
-    // Center camera ray determines exact crosshair aim point
     const camOrigin = this.camera.position.clone();
     const camDir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
     const worldTargets = world.getRaycastTargets();
@@ -1108,6 +1259,7 @@ export class PlayerController {
 
     if (this.activeWeapon === 'sawlauncher') {
       this.spawnSawProjectile(muzzleWorld, baseDir, damage, spec.knockback);
+      this.spawnShockwave(muzzleWorld, 0xff9a38, 1.4, 0.2);
     } else {
       for (let p = 0; p < spec.pellets; p++) {
         const dir = baseDir.clone();
@@ -1134,16 +1286,22 @@ export class PlayerController {
           endPoint.copy(zombieHit.point);
           const dmgFinal = zombieHit.isHeadshot ? damage * 1.65 : damage;
           const res = combat.damageZombie(zombieHit.id, dmgFinal, dir, spec.knockback);
-          this.spawnSparks(zombieHit.point, zombieHit.isHeadshot ? 'yellow' : 'red', 5);
-          if (res && this.hitCallback) {
-            this.hitCallback(res.killed, zombieHit.isHeadshot);
+          this.spawnSparks(zombieHit.point, zombieHit.isHeadshot ? 'yellow' : 'red', 6);
+          if (res) {
+            this.recordHitMarker(res.killed, zombieHit.isHeadshot);
+            if (res.killed) {
+              this.spawnShockwave(zombieHit.point, 0xffaa38, 2.8, 0.3);
+            }
+            if (this.hitCallback) {
+              this.hitCallback(res.killed, zombieHit.isHeadshot);
+            }
           }
         } else if (wallHit.length > 0) {
           this.spawnSparks(endPoint, 'yellow', 3);
         }
 
-        const tracerColor = this.activeWeapon === 'shotgun' ? 0xffb347 : 0xffe49e;
-        this.spawnTracer(muzzleWorld, endPoint, tracerColor, 0.08);
+        const tracerColor = this.activeWeapon === 'shotgun' ? 0xff9d2e : 0xffe484;
+        this.spawnTracerBolt(muzzleWorld, endPoint, tracerColor, this.activeWeapon === 'shotgun' ? 0.95 : 1.15, 0.09);
       }
     }
 
@@ -1161,16 +1319,16 @@ export class PlayerController {
   ): void {
     const group = new THREE.Group();
     const blade = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.28, 0.28, 0.03, 18),
+      new THREE.CylinderGeometry(0.29, 0.29, 0.032, 20),
       this.materials.hazardOrange
     );
     const rim = new THREE.Mesh(
-      new THREE.TorusGeometry(0.26, 0.028, 6, 18).rotateX(Math.PI / 2),
+      new THREE.TorusGeometry(0.275, 0.03, 6, 20).rotateX(Math.PI / 2),
       this.materials.scrapMetal
     );
     const glow = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.11, 0.11, 0.05, 10),
-      new THREE.MeshBasicMaterial({ color: 0xffd166 })
+      new THREE.CylinderGeometry(0.12, 0.12, 0.055, 12),
+      new THREE.MeshBasicMaterial({ color: 0xffd15c, toneMapped: false })
     );
     group.add(blade, rim, glow);
     group.position.copy(origin);
@@ -1180,7 +1338,7 @@ export class PlayerController {
       mesh: group,
       position: origin.clone(),
       prevPosition: origin.clone(),
-      velocity: dir.clone().multiplyScalar(32),
+      velocity: dir.clone().multiplyScalar(33),
       damage,
       knockback,
       life: 2.2,
@@ -1188,18 +1346,46 @@ export class PlayerController {
     });
   }
 
-  private spawnTracer(from: THREE.Vector3, to: THREE.Vector3, color: number, duration: number): void {
-    const geo = new THREE.BufferGeometry().setFromPoints([from.clone(), to.clone()]);
-    const mat = new THREE.LineBasicMaterial({
+  private spawnTracerBolt(
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    color: number,
+    thicknessScale: number,
+    duration: number
+  ): void {
+    const length = Math.max(0.25, from.distanceTo(to));
+    const mat = new THREE.MeshBasicMaterial({
       color,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.95,
       blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
     });
-    const line = new THREE.Line(geo, mat);
-    line.frustumCulled = false;
-    this.scene.add(line);
-    this.tracers.push({ line, mat, life: duration, maxLife: duration });
+    const mesh = new THREE.Mesh(this.tracerGeo, mat);
+    mesh.position.copy(from).lerp(to, 0.5);
+    mesh.lookAt(to);
+    mesh.scale.set(thicknessScale, thicknessScale, length);
+    mesh.frustumCulled = false;
+    this.scene.add(mesh);
+    this.tracers.push({ mesh, mat, life: duration, maxLife: duration });
+  }
+
+  private spawnShockwave(pos: THREE.Vector3, color: number, maxScale: number, duration: number): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const mesh = new THREE.Mesh(this.shockGeo, mat);
+    mesh.position.copy(pos);
+    mesh.lookAt(this.camera.position);
+    this.scene.add(mesh);
+    this.shockwaves.push({ mesh, mat, life: duration, maxLife: duration, maxScale });
   }
 
   private spawnSparks(pos: THREE.Vector3, kind: 'orange' | 'yellow' | 'red', count: number): void {
@@ -1216,12 +1402,12 @@ export class PlayerController {
       this.sparks.push({
         mesh,
         vel: new THREE.Vector3(
-          (Math.random() - 0.5) * 7,
-          1.5 + Math.random() * 4.5,
-          (Math.random() - 0.5) * 7
+          (Math.random() - 0.5) * 7.5,
+          1.6 + Math.random() * 4.8,
+          (Math.random() - 0.5) * 7.5
         ),
-        life: 0.18 + Math.random() * 0.18,
-        maxLife: 0.36,
+        life: 0.2 + Math.random() * 0.18,
+        maxLife: 0.38,
       });
     }
   }
@@ -1229,7 +1415,6 @@ export class PlayerController {
   update(dt: number, world: IWorldManager, combat: CombatTargetInterface): void {
     const clampedDt = Math.min(dt, 0.05);
 
-    // Optional keyboard look helpers (gentle fallback for trackpad/no-mouse users)
     if (!this.inputBlocked) {
       if (this.keys.has('ArrowLeft')) this.yaw += clampedDt * 2.1;
       if (this.keys.has('ArrowRight')) this.yaw -= clampedDt * 2.1;
@@ -1237,8 +1422,10 @@ export class PlayerController {
       if (this.keys.has('ArrowDown')) this.pitch = Math.max(-1.18, this.pitch - clampedDt * 1.4);
     }
 
-    // Cooldowns & reload
     this.fireCooldown = Math.max(0, this.fireCooldown - clampedDt);
+    this.damageFlash = Math.max(0, this.damageFlash - clampedDt * 2.2);
+    this.hitMarkerTimer = Math.max(0, this.hitMarkerTimer - clampedDt);
+
     if (this.reloadTimer > 0) {
       this.reloadTimer -= clampedDt;
       if (this.reloadTimer <= 0) {
@@ -1249,18 +1436,16 @@ export class PlayerController {
       }
     }
 
-    // Update FX
-    this.sawLauncherDisc.rotation.y += clampedDt * 12;
+    this.sawLauncherDisc.rotation.y += clampedDt * 14;
     this.updateFX(clampedDt, world, combat);
 
-    // Handle winch vertical zip override
     if (this.winchZipActive) {
       this.winchZipTimer += clampedDt;
       const t = Math.min(1, this.winchZipTimer / WINCH_ZIP_DURATION);
       const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
       this.position.lerpVectors(this.winchStart, this.winchEnd, ease);
-      this.winchRingMat.opacity = Math.sin(t * Math.PI) * 0.85;
-      this.winchRing.scale.setScalar(0.85 + Math.sin(t * Math.PI * 3) * 0.15);
+      this.winchRingMat.opacity = Math.sin(t * Math.PI) * 0.9;
+      this.winchRing.scale.setScalar(0.85 + Math.sin(t * Math.PI * 3) * 0.16);
       this.winchRing.position.y = 0.9 + Math.sin(t * Math.PI) * 0.35;
 
       if (t >= 1) {
@@ -1272,31 +1457,20 @@ export class PlayerController {
       this.updateLocomotion(clampedDt, world);
     }
 
-    // Update articulated character visuals
     this.mesh.position.copy(this.position);
     this.mesh.rotation.y = this.yaw;
     this.updateCharacterAnimation(clampedDt);
-
-    // Update over-the-shoulder camera (with Engineer Rig mode & wall pullback)
     this.updateCamera(clampedDt, world);
-
-    // Update cyan laser target designator
     this.updateLaserDesignator(world, combat);
 
-    // Auto-fire if holding trigger
-    if (this.mouseLeftDown && !this.isEngineerMode() && !this.inputBlocked) {
-      this.tryFire(world, combat, !this.triggerJustPressed);
-    }
-    this.triggerJustPressed = false;
+    // NOTE: GameEngine.loop is the SOLE consumer of consumeTriggerJustPressed() and isLeftMouseDown()
+    // so Left-Clicking in Engineer Mode (slots 4, 5, 6) reliably places kits every single time!
   }
 
   private updateLocomotion(dt: number, world: IWorldManager): void {
-    const moveFwd =
-      (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
-    const moveSide =
-      (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
+    const moveFwd = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
+    const moveSide = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
 
-    // Camera-relative horizontal basis derived from player yaw
     this.tmpForward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     this.tmpRight.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
@@ -1305,9 +1479,7 @@ export class PlayerController {
       moveDir.addScaledVector(this.tmpForward, moveFwd);
       moveDir.addScaledVector(this.tmpRight, moveSide);
     }
-    if (moveDir.lengthSq() > 0.0001) {
-      moveDir.normalize();
-    }
+    if (moveDir.lengthSq() > 0.0001) moveDir.normalize();
 
     const sprinting = this.isSprinting() && moveFwd >= 0 && !this.isADS();
     const targetSpeed = sprinting ? SPRINT_SPEED : this.isADS() ? WALK_SPEED * 0.65 : WALK_SPEED;
@@ -1330,7 +1502,6 @@ export class PlayerController {
     this.floor = resolved.floor;
 
     if (this.position.y >= resolved.position.y - 0.02 && this.velocity.y <= 0) {
-      // Check if we hit floor/stair surface
       if (Math.abs(resolved.position.y - nextPos.y) > 0.002 && nextPos.y < resolved.position.y) {
         this.grounded = true;
         this.velocity.y = 0;
@@ -1354,12 +1525,13 @@ export class PlayerController {
     this.leftLeg.rotation.x = Math.sin(this.walkPhase) * strideAmp;
     this.rightLeg.rotation.x = -Math.sin(this.walkPhase) * strideAmp;
 
-    // Gentle torso lean & breathing bob
-    const bob = this.grounded && horizSpeed > 0.3 ? Math.abs(Math.sin(this.walkPhase)) * 0.05 : Math.sin(this.walkPhase) * 0.014;
+    const bob =
+      this.grounded && horizSpeed > 0.3
+        ? Math.abs(Math.sin(this.walkPhase)) * 0.05
+        : Math.sin(this.walkPhase) * 0.014;
     this.bodyPivot.position.y = bob;
     this.bodyPivot.rotation.x = this.isSprinting() && horizSpeed > 2 ? -0.1 : 0;
 
-    // Aim arms follow pitch softly
     this.armRecoilOffset = THREE.MathUtils.lerp(this.armRecoilOffset, 0, 1 - Math.exp(-16 * dt));
     const aimPitch = this.isEngineerMode() ? -0.25 : this.pitch * 0.65;
     this.rightArm.rotation.x = aimPitch + this.armRecoilOffset * 1.6;
@@ -1382,7 +1554,6 @@ export class PlayerController {
     const effectiveYaw = this.yaw + this.recoilYawOffset;
     const effectivePitch = THREE.MathUtils.clamp(this.pitch + this.recoilPitchOffset, -1.2, 0.75);
 
-    // Camera framing preset: Combat vs ADS vs Engineer Rig Mode (~28% wider & higher)
     const engMode = this.isEngineerMode();
     const adsMode = this.isADS();
 
@@ -1412,7 +1583,6 @@ export class PlayerController {
     const backDir = lookDir.clone().negate();
     let finalDist = targetDist;
 
-    // Wall collision pullback raycast so camera stays crisp indoors
     this.raycaster.set(pivot, backDir);
     this.raycaster.far = targetDist;
     const hits = this.raycaster.intersectObjects(world.getRaycastTargets(), true);
@@ -1421,17 +1591,14 @@ export class PlayerController {
     }
 
     const desiredCamPos = pivot.clone().addScaledVector(backDir, finalDist);
-    // Keep camera above floor slightly unless looking up from stairs
     const floorClearance = this.position.y + 0.55;
     if (desiredCamPos.y < floorClearance && effectivePitch >= 0) {
       desiredCamPos.y = floorClearance;
     }
 
     // Clamp indoor camera strictly below overhead floor slabs (exterior & roof stay uncapped)
-    const isIndoors =
-      Math.abs(this.position.x) <= 10.2 && Math.abs(this.position.z) <= 10.2;
-    const camInBuilding =
-      Math.abs(desiredCamPos.x) <= 10.2 && Math.abs(desiredCamPos.z) <= 10.2;
+    const isIndoors = Math.abs(this.position.x) <= 10.2 && Math.abs(this.position.z) <= 10.2;
+    const camInBuilding = Math.abs(desiredCamPos.x) <= 10.2 && Math.abs(desiredCamPos.z) <= 10.2;
     const ceilingCap =
       (isIndoors || camInBuilding) && this.floor === 0
         ? 3.62
@@ -1448,7 +1615,6 @@ export class PlayerController {
     this.camCurrentPos.lerp(desiredCamPos, smooth);
     this.camCurrentLook.lerp(desiredLook, smooth);
 
-    // Enforce ceiling clearance on final lerped Y as well when indoors
     if (
       this.camCurrentPos.y > ceilingCap &&
       Math.abs(this.camCurrentPos.x) <= 10.2 &&
@@ -1511,8 +1677,7 @@ export class PlayerController {
 
     this.laserDot.visible = true;
     this.laserDot.position.copy(hitPoint);
-    const dotPulse = zHit ? 1.55 : 0.9;
-    this.laserDot.scale.setScalar(dotPulse);
+    this.laserDot.scale.setScalar(zHit ? 1.6 : 0.95);
   }
 
   private updateFX(dt: number, world: IWorldManager, combat: CombatTargetInterface): void {
@@ -1527,12 +1692,29 @@ export class PlayerController {
       const t = this.tracers[i];
       t.life -= dt;
       if (t.life <= 0) {
-        this.scene.remove(t.line);
-        t.line.geometry.dispose();
+        this.scene.remove(t.mesh);
         t.mat.dispose();
         this.tracers.splice(i, 1);
       } else {
-        t.mat.opacity = (t.life / t.maxLife) * 0.9;
+        const k = t.life / t.maxLife;
+        t.mat.opacity = k * 0.95;
+        t.mesh.scale.x = Math.max(0.2, k * 1.1);
+        t.mesh.scale.y = Math.max(0.2, k * 1.1);
+      }
+    }
+
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.life -= dt;
+      if (sw.life <= 0) {
+        this.scene.remove(sw.mesh);
+        sw.mat.dispose();
+        this.shockwaves.splice(i, 1);
+      } else {
+        const p = 1 - sw.life / sw.maxLife;
+        sw.mesh.scale.setScalar(0.5 + p * sw.maxScale);
+        sw.mat.opacity = (1 - p) * 0.85;
+        sw.mesh.lookAt(this.camera.position);
       }
     }
 
@@ -1545,25 +1727,25 @@ export class PlayerController {
       s.mesh.position.copy(s.position);
       s.mesh.rotation.y += dt * 36;
 
-      // Pierce zombies along segment
       const hits = combat.damageZombiesAlongSegment(
         s.prevPosition,
         s.position,
-        0.52,
+        0.54,
         s.damage,
         s.knockback,
         s.piercedIds
       );
       for (const h of hits) {
         s.piercedIds.add(h.id);
-        this.spawnSparks(h.position, 'orange', 6);
+        this.spawnSparks(h.position, 'orange', 7);
+        this.spawnShockwave(h.position, 0xff9a38, h.killed ? 3.2 : 1.9, 0.24);
         this.sound.playSawTrapHit();
+        this.recordHitMarker(h.killed, h.isHeadshot);
         if (this.hitCallback) {
           this.hitCallback(h.killed, h.isHeadshot);
         }
       }
 
-      // Check world impact or pierce limit
       const stepDist = s.prevPosition.distanceTo(s.position);
       let hitWall = false;
       if (stepDist > 0.01) {
@@ -1572,7 +1754,8 @@ export class PlayerController {
         this.raycaster.far = stepDist;
         const envHits = this.raycaster.intersectObjects(envTargets, true);
         if (envHits.length > 0) {
-          this.spawnSparks(envHits[0].point, 'orange', 7);
+          this.spawnSparks(envHits[0].point, 'orange', 8);
+          this.spawnShockwave(envHits[0].point, 0xffbe55, 1.5, 0.2);
           hitWall = true;
         }
       }
@@ -1592,8 +1775,7 @@ export class PlayerController {
       } else {
         sp.vel.y -= 14 * dt;
         sp.mesh.position.addScaledVector(sp.vel, dt);
-        const sc = Math.max(0.1, sp.life / sp.maxLife);
-        sp.mesh.scale.setScalar(sc);
+        sp.mesh.scale.setScalar(Math.max(0.1, sp.life / sp.maxLife));
       }
     }
   }
@@ -1608,6 +1790,9 @@ export class PlayerController {
     document.removeEventListener('pointerlockchange', this.onPointerLockChangeBound);
     this.clearFX();
     this.scene.remove(this.mesh, this.laserBeam, this.laserDot);
+    this.contactShadowTex.dispose();
+    this.tracerGeo.dispose();
+    this.shockGeo.dispose();
     this.sparkGeo.dispose();
     this.sparkOrangeMat.dispose();
     this.sparkYellowMat.dispose();

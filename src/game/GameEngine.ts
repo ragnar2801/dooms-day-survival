@@ -1,8 +1,15 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { createDuskEnvironment } from '../art/environment';
 import { createGameMaterials } from '../art/materials';
 import { SoundEngine } from '../audio/soundEngine';
 import { DefenseManager, PlayerController, ZombieAndNPCManager } from '../entities';
 import {
+  DefenseSocket,
   FLOOR_HEIGHTS,
   FloorIndex,
   GameMaterialLibrary,
@@ -10,6 +17,7 @@ import {
   HUDState,
   KitId,
   ResourceInventory,
+  SocketType,
   UIActions,
   WeaponId,
   XRayMarker,
@@ -40,6 +48,12 @@ const SLOT_TO_KIT: Partial<Record<HotbarSlot, KitId>> = {
   6: 'turret',
 };
 
+const KIT_TO_SOCKET: Record<KitId, SocketType> = {
+  barricade: 'barricade',
+  sawtrap: 'trap',
+  turret: 'turret',
+};
+
 const KIT_LABELS: Record<KitId, string> = {
   barricade: 'Barricade Kit',
   sawtrap: 'Sawblade Trap Kit',
@@ -50,6 +64,70 @@ const WEAPON_LABELS: Record<WeaponId, string> = {
   bullpup: 'Bullpup Carbine',
   sawlauncher: 'Sawblade Launcher',
   shotgun: '12G Drum Shotgun',
+};
+
+const HIT_PRIORITY: Record<'none' | 'hit' | 'crit' | 'kill', number> = {
+  none: 0,
+  hit: 1,
+  crit: 2,
+  kill: 3,
+};
+
+/** Subtle atmospheric vignette + cool-shadow / warm-highlight cinematic grading + micro-sharpen */
+const CinematicGradeShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uResolution: { value: new THREE.Vector2(1280, 720) },
+    uVignetteStrength: { value: 0.34 },
+    uContrast: { value: 1.06 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uResolution;
+    uniform float uVignetteStrength;
+    uniform float uContrast;
+    varying vec2 vUv;
+
+    void main() {
+      vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+      vec4 base = texture2D(tDiffuse, vUv);
+      vec3 col = base.rgb;
+
+      // Subtle unsharp mask for crisp edges after bloom
+      vec3 blur = (
+        texture2D(tDiffuse, vUv + vec2(texel.x, 0.0)).rgb +
+        texture2D(tDiffuse, vUv - vec2(texel.x, 0.0)).rgb +
+        texture2D(tDiffuse, vUv + vec2(0.0, texel.y)).rgb +
+        texture2D(tDiffuse, vUv - vec2(0.0, texel.y)).rgb
+      ) * 0.25;
+      col = max(col + (col - blur) * 0.16, vec3(0.0));
+
+      // Gentle S-curve contrast in linear HDR space
+      col = max((col - 0.18) * uContrast + 0.18, vec3(0.0));
+
+      // Subtle split-tone: cool slate shadows, warm ember highlights
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      float shadowMask = 1.0 - smoothstep(0.0, 0.42, luma);
+      float highlightMask = smoothstep(0.38, 1.2, luma);
+      col += vec3(-0.008, 0.002, 0.016) * shadowMask;
+      col += vec3(0.022, 0.008, -0.010) * highlightMask;
+
+      // Soft cinematic edge vignette
+      vec2 centered = vUv - 0.5;
+      float dist = length(centered * vec2(1.08, 1.0));
+      float vig = 1.0 - smoothstep(0.42, 0.92, dist) * uVignetteStrength;
+      col = max(col * vig, vec3(0.0));
+
+      gl_FragColor = vec4(col, base.a);
+    }
+  `,
 };
 
 function getUpgradeCost(currentTier: number): { scrap: number; motors: number; cells: number } | null {
@@ -114,6 +192,8 @@ export interface DoomsdayDebugAPI {
     npcFloorAssignment: FloorIndex | 'split';
     turretStatus: HUDState['activeTurretStatus'];
     placedDefensesCount: number;
+    lockedSocket: string | null;
+    graphicsQuality: 'ultra' | 'perf';
     modalOpen: boolean;
     muted: boolean;
   };
@@ -129,6 +209,9 @@ export interface DoomsdayDebugAPI {
   startSiege(): void;
   cycleNpcAssignment(): void;
   fire(): boolean;
+  placeDefense(): string | null;
+  getLockedSocket(): string | null;
+  toggleGraphics(): 'ultra' | 'perf';
   toggleMute(): boolean;
   restart(): void;
 }
@@ -144,6 +227,13 @@ export class GameEngine {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
+  private readonly envTexture: THREE.Texture | null = null;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private gradePass: ShaderPass | null = null;
+  private composerTarget: THREE.WebGLRenderTarget | null = null;
+  private graphicsQuality: 'ultra' | 'perf' = 'ultra';
+
   private readonly materials: GameMaterialLibrary;
   private readonly sound: SoundEngine;
   private readonly world: WorldManager;
@@ -163,6 +253,8 @@ export class GameEngine {
   private inventory: ResourceInventory = createInitialInventory();
   private npcFloorAssignment: FloorIndex | 'split' = 'split';
   private placedDefensesCount = 0;
+  private lockedSocket: DefenseSocket | null = null;
+  private pendingHitMarker: 'none' | 'hit' | 'crit' | 'kill' = 'none';
 
   private rafId: number | null = null;
   private lastTimestamp = 0;
@@ -189,17 +281,27 @@ export class GameEngine {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#0c131d');
-    this.scene.fog = new THREE.FogExp2('#0f1622', 0.0115);
+    this.scene.fog = new THREE.FogExp2('#0f1622', 0.0112);
+
+    // Dusk-urban PMREM environment IBL for metallic guns, turrets, spools, and wet puddles
+    try {
+      this.envTexture = createDuskEnvironment(this.renderer);
+      this.scene.environment = this.envTexture;
+      this.scene.environmentIntensity = 0.88;
+    } catch {
+      this.envTexture = null;
+    }
 
     this.camera = new THREE.PerspectiveCamera(
       62,
@@ -207,6 +309,8 @@ export class GameEngine {
       0.1,
       180
     );
+
+    this.initPostProcessing(dpr);
 
     this.materials = createGameMaterials();
     this.sound = new SoundEngine();
@@ -273,6 +377,7 @@ export class GameEngine {
       onStartSiegeEarly: () => this.startSiegeEarly(),
       onToggleMute: () => this.toggleMute(),
       onRestart: () => this.restartGame(),
+      onToggleGraphics: () => this.toggleGraphics(),
     };
     this.ui.init(actions);
 
@@ -287,6 +392,94 @@ export class GameEngine {
     this.exposeDebugAPI();
     this.lastTimestamp = performance.now();
     this.loop(this.lastTimestamp);
+  }
+
+  private initPostProcessing(dpr: number): void {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    const targetW = Math.max(1, Math.floor(w * dpr));
+    const targetH = Math.max(1, Math.floor(h * dpr));
+
+    const gl = this.renderer.getContext();
+    const isWebGL2 = this.renderer.capabilities.isWebGL2;
+
+    let renderTarget: THREE.WebGLRenderTarget | null = null;
+    if (isWebGL2) {
+      try {
+        renderTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
+          type: THREE.HalfFloatType,
+          samples: 4,
+        });
+      } catch {
+        renderTarget = null;
+      }
+    }
+
+    if (!renderTarget) {
+      try {
+        renderTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
+          type: THREE.HalfFloatType,
+        });
+      } catch {
+        renderTarget = null;
+      }
+    }
+
+    if (!renderTarget || !gl) {
+      this.composer = null;
+      this.graphicsQuality = 'perf';
+      return;
+    }
+
+    try {
+      this.composerTarget = renderTarget;
+      const composer = new EffectComposer(this.renderer, renderTarget);
+      composer.setPixelRatio(dpr);
+      composer.setSize(w, h);
+
+      const renderPass = new RenderPass(this.scene, this.camera);
+      composer.addPass(renderPass);
+
+      const bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(w, h),
+        0.48,
+        0.42,
+        0.88
+      );
+      composer.addPass(bloomPass);
+
+      const gradePass = new ShaderPass(CinematicGradeShader);
+      gradePass.uniforms.uResolution.value.set(targetW, targetH);
+      composer.addPass(gradePass);
+
+      const outputPass = new OutputPass();
+      composer.addPass(outputPass);
+
+      this.composer = composer;
+      this.bloomPass = bloomPass;
+      this.gradePass = gradePass;
+    } catch {
+      renderTarget.dispose();
+      this.composerTarget = null;
+      this.composer = null;
+      this.bloomPass = null;
+      this.gradePass = null;
+      this.graphicsQuality = 'perf';
+    }
+  }
+
+  private toggleGraphics(): 'ultra' | 'perf' {
+    if (this.graphicsQuality === 'ultra') {
+      this.graphicsQuality = 'perf';
+      this.ui.showToast('Graphics: PERF (Direct Render)', 'info');
+    } else if (this.composer) {
+      this.graphicsQuality = 'ultra';
+      this.ui.showToast('Graphics: ULTRA (HDR Bloom + Grade)', 'good');
+    } else {
+      this.ui.showToast('HDR Post-Processing unavailable on this GPU', 'warn');
+    }
+    this.pushHUDUpdate();
+    return this.graphicsQuality;
   }
 
   private exposeDebugAPI(): void {
@@ -331,6 +524,8 @@ export class GameEngine {
           npcFloorAssignment: this.npcFloorAssignment,
           turretStatus: this.defenses.getActiveTurretStatus(),
           placedDefensesCount: this.placedDefensesCount,
+          lockedSocket: this.lockedSocket?.label ?? null,
+          graphicsQuality: this.graphicsQuality,
           modalOpen: this.ui.isModalOpen(),
           muted: this.sound.muted,
         };
@@ -347,18 +542,56 @@ export class GameEngine {
       startSiege: () => this.startSiegeEarly(),
       cycleNpcAssignment: () => this.cycleNpcAssignment(),
       fire: () => this.triggerPrimaryAction(false),
+      placeDefense: () => this.debugPlaceDefense(),
+      getLockedSocket: () => this.lockedSocket?.label ?? null,
+      toggleGraphics: () => this.toggleGraphics(),
       toggleMute: () => this.toggleMute(),
       restart: () => this.restartGame(),
     };
   }
 
+  private debugPlaceDefense(): string | null {
+    const slot = this.player.getHUDWeaponInfo().activeSlot;
+    const kit = SLOT_TO_KIT[slot];
+    if (!kit) return null;
+    this.lockedSocket = this.defenses.updatePreview(
+      kit,
+      this.player.getPosition(),
+      this.player.getAimRay(),
+      this.world,
+      this.player.getFloor()
+    );
+    this.world.setSocketHighlight?.(
+      KIT_TO_SOCKET[kit],
+      this.player.getFloor(),
+      this.lockedSocket?.id ?? null
+    );
+    const placed = this.deployCurrentKit();
+    return placed?.id ?? null;
+  }
+
   private onResize(): void {
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
+
+    if (this.composer) {
+      this.composer.setPixelRatio(dpr);
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.setSize(w, h);
+    }
+    if (this.gradePass) {
+      this.gradePass.uniforms.uResolution.value.set(
+        Math.max(1, Math.floor(w * dpr)),
+        Math.max(1, Math.floor(h * dpr))
+      );
+    }
   }
 
   private onVisibilityChange(): void {
@@ -380,7 +613,6 @@ export class GameEngine {
 
     if (!this.started) {
       if (e.code === 'Enter' || e.code === 'Space') {
-        // Ignore if a button already has focus so browser doesn't double-fire
         if (tag !== 'BUTTON') {
           this.startGame();
         }
@@ -460,10 +692,13 @@ export class GameEngine {
     this.inventory = createInitialInventory();
     this.npcFloorAssignment = 'split';
     this.placedDefensesCount = 0;
+    this.lockedSocket = null;
+    this.pendingHitMarker = 'none';
 
     this.world.structuralIntegrity = 100;
     this.world.repairPillars(100);
     this.world.spawnWaveCrates(1);
+    this.world.setSocketHighlight?.(null, 1, null);
 
     this.defenses.reset(this.world);
     this.zombies.reset();
@@ -587,6 +822,21 @@ export class GameEngine {
 
   private selectSlot(slot: HotbarSlot): void {
     this.player.setActiveSlot(slot);
+    // Immediately refresh preview & socket beacons on slot change
+    const kit = SLOT_TO_KIT[slot] ?? null;
+    this.lockedSocket = this.defenses.updatePreview(
+      kit,
+      this.player.getPosition(),
+      this.player.getAimRay(),
+      this.world,
+      this.player.getFloor()
+    );
+    this.world.setSocketHighlight?.(
+      kit ? KIT_TO_SOCKET[kit] : null,
+      this.player.getFloor(),
+      this.lockedSocket?.id ?? null
+    );
+    this.pushHUDUpdate();
   }
 
   private zipToFloor(floor: FloorIndex): boolean {
@@ -649,9 +899,10 @@ export class GameEngine {
     this.inventory.motors += motorBonus;
     this.inventory.cells += cellBonus;
 
-    const bonusText = cellBonus > 0
-      ? `+${scrapBonus} Scrap, +${motorBonus} Motor, +${cellBonus} Cell`
-      : `+${scrapBonus} Scrap, +${motorBonus} Motor`;
+    const bonusText =
+      cellBonus > 0
+        ? `+${scrapBonus} Scrap, +${motorBonus} Motor, +${cellBonus} Cell`
+        : `+${scrapBonus} Scrap, +${motorBonus} Motor`;
 
     this.wave += 1;
     this.phase = 'prep';
@@ -669,6 +920,7 @@ export class GameEngine {
       saveBestWave(this.bestWave);
     }
     this.player.setInputBlocked(true);
+    this.world.setSocketHighlight?.(null, this.player.getFloor(), null);
     if (document.pointerLockElement) {
       document.exitPointerLock?.();
     }
@@ -683,8 +935,57 @@ export class GameEngine {
     return next;
   }
 
+  private deployCurrentKit(): DefenseSocket | null {
+    const slot = this.player.getHUDWeaponInfo().activeSlot;
+    const kit = SLOT_TO_KIT[slot];
+    if (!kit) return null;
+
+    if (this.inventory.kits[kit] <= 0) {
+      this.ui.showToast(`No ${KIT_LABELS[kit]}s in stock — press [F] to print!`, 'warn');
+      return null;
+    }
+
+    const previewSocket = this.defenses.getPreviewSocket();
+    if (!previewSocket) {
+      this.ui.showToast('Aim at a glowing socket on this floor — or use Winch [Z]', 'info');
+      return null;
+    }
+
+    const placed = this.defenses.tryPlaceAtPreview(kit);
+    if (placed) {
+      this.inventory.kits[kit] -= 1;
+      this.placedDefensesCount += 1;
+      this.ui.showToast(`Deployed ${KIT_LABELS[kit]} → ${placed.label}`, 'good');
+
+      // Immediately refresh preview & beacons onto the next open socket
+      this.lockedSocket = this.defenses.updatePreview(
+        kit,
+        this.player.getPosition(),
+        this.player.getAimRay(),
+        this.world,
+        this.player.getFloor()
+      );
+      this.world.setSocketHighlight?.(
+        KIT_TO_SOCKET[kit],
+        this.player.getFloor(),
+        this.lockedSocket?.id ?? null
+      );
+      this.pushHUDUpdate();
+      return placed;
+    }
+    return null;
+  }
+
   private handleInteract(): void {
     const pos = this.player.getPosition();
+
+    // 0. If holding a kit slot with a locked hologram socket and available stock, deploy right on [E]!
+    const slot = this.player.getHUDWeaponInfo().activeSlot;
+    const kit = SLOT_TO_KIT[slot];
+    if (kit && this.inventory.kits[kit] > 0 && this.defenses.getPreviewSocket()) {
+      this.deployCurrentKit();
+      return;
+    }
 
     // 1. Scavenge crate nearby
     const crate = this.world.collectNearbyCrate(pos);
@@ -733,19 +1034,7 @@ export class GameEngine {
 
     if (kit) {
       if (held) return false;
-      if (this.inventory.kits[kit] <= 0) {
-        this.ui.showToast(`No ${KIT_LABELS[kit]}s in stock — press [F] to print!`, 'warn');
-        return false;
-      }
-      const placed = this.defenses.tryPlaceAtPreview(kit);
-      if (placed) {
-        this.inventory.kits[kit] -= 1;
-        this.placedDefensesCount += 1;
-        this.ui.showToast(`Deployed ${KIT_LABELS[kit]} at ${placed.label}`, 'good');
-        return true;
-      }
-      this.ui.showToast('Aim at a glowing socket to place defense', 'info');
-      return false;
+      return this.deployCurrentKit() !== null;
     }
 
     return this.player.tryFire(this.world, this.zombies, held);
@@ -753,6 +1042,19 @@ export class GameEngine {
 
   private computeInteractPrompt(): string | null {
     const pos = this.player.getPosition();
+
+    // If holding a kit slot, give crystal-clear deployment guidance first
+    const slot = this.player.getHUDWeaponInfo().activeSlot;
+    const kit = SLOT_TO_KIT[slot];
+    if (kit) {
+      if (this.inventory.kits[kit] <= 0) {
+        return '[F] Print More Kits';
+      }
+      if (this.lockedSocket) {
+        return `[LMB] / [E] Deploy ${KIT_LABELS[kit]} → ${this.lockedSocket.label}`;
+      }
+      return 'Aim at a glowing socket on this floor';
+    }
 
     // Check uncollected crate
     for (const c of this.world.crates) {
@@ -770,16 +1072,6 @@ export class GameEngine {
     const wDist = Math.hypot(pos.x - this.world.winchXZ.x, pos.z - this.world.winchXZ.z);
     if (wDist < 2.8) {
       return '[Z] / [E] Cycle Winch Floor';
-    }
-
-    // If holding a kit slot, hint placement
-    const slot = this.player.getHUDWeaponInfo().activeSlot;
-    const kit = SLOT_TO_KIT[slot];
-    if (kit) {
-      if (this.inventory.kits[kit] > 0) {
-        return `[LMB] Snap ${KIT_LABELS[kit]}`;
-      }
-      return '[F] Print More Kits';
     }
 
     return null;
@@ -854,6 +1146,9 @@ export class GameEngine {
       });
     }
 
+    const hitMarkerKind = this.pendingHitMarker;
+    this.pendingHitMarker = 'none';
+
     const hudState: HUDState = {
       hp: Math.max(0, Math.round(this.player.hp)),
       maxHp: this.player.maxHp,
@@ -880,9 +1175,21 @@ export class GameEngine {
       activeTurretStatus: this.defenses.getActiveTurretStatus(),
       radarBlips,
       xrayMarkers: this.buildXRayMarkers(),
+      lockedSocketLabel: this.lockedSocket?.label ?? null,
+      hitMarkerKind,
+      damageFlash: this.player.getDamageFlash(),
+      graphicsQuality: this.graphicsQuality,
     };
 
     this.ui.updateHUD(hudState, this.camera);
+  }
+
+  private renderFrame(): void {
+    if (this.graphicsQuality === 'ultra' && this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   private readonly loop = (now: number): void => {
@@ -922,7 +1229,7 @@ export class GameEngine {
       this.tmpTitleLook.set(0.35, FLOOR_HEIGHTS[1] + 0.9, -2.8);
       this.camera.position.copy(this.tmpTitlePos);
       this.camera.lookAt(this.tmpTitleLook);
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       return;
     }
 
@@ -945,10 +1252,26 @@ export class GameEngine {
       }
     }
 
-    // Update player
+    // 1. Update player locomotion, camera, aim ray, and weapon cooldowns
     this.player.update(dt, this.world, this.zombies);
 
-    // Handle left mouse primary action (deploy kit or shoot weapon)
+    // 2. BEFORE consuming left click, update hologram placement preview & socket beacon highlights!
+    const activeSlot = this.player.getHUDWeaponInfo().activeSlot;
+    const previewKit = activePlay && !modalOpen ? (SLOT_TO_KIT[activeSlot] ?? null) : null;
+    this.lockedSocket = this.defenses.updatePreview(
+      previewKit,
+      this.player.getPosition(),
+      this.player.getAimRay(),
+      this.world,
+      this.player.getFloor()
+    );
+    this.world.setSocketHighlight?.(
+      previewKit ? KIT_TO_SOCKET[previewKit] : null,
+      this.player.getFloor(),
+      this.lockedSocket?.id ?? null
+    );
+
+    // 3. Consume left mouse trigger AFTER preview is guaranteed up-to-date
     if (activePlay && !modalOpen) {
       const justPressed = this.player.consumeTriggerJustPressed();
       const held = this.player.isLeftMouseDown();
@@ -961,10 +1284,11 @@ export class GameEngine {
       this.player.consumeTriggerJustPressed();
     }
 
-    // Update hologram placement preview
-    const activeSlot = this.player.getHUDWeaponInfo().activeSlot;
-    const previewKit = activePlay && !modalOpen ? (SLOT_TO_KIT[activeSlot] ?? null) : null;
-    this.defenses.updatePreview(previewKit, this.player.getPosition(), this.player.getAimRay(), this.world);
+    // Accumulate highest-priority hitmarker pulse so it is never lost between HUD syncs
+    const newHit = this.player.consumeHitMarker();
+    if (HIT_PRIORITY[newHit] > HIT_PRIORITY[this.pendingHitMarker]) {
+      this.pendingHitMarker = newHit;
+    }
 
     // Update defenses & drain/recharge battery
     const laserInfo = this.player.getLaserTarget();
@@ -1014,8 +1338,8 @@ export class GameEngine {
         : 0.15;
     this.sound.updateAmbience(this.phase === 'siege', threatRatio);
 
-    // Render frame
-    this.renderer.render(this.scene, this.camera);
+    // Render frame (HDR composer in ultra mode, direct renderer in perf mode)
+    this.renderFrame();
 
     // Throttled HUD update (~30Hz keeps DOM ultra-crisp with minimal overhead)
     this.hudSyncAccum += dt;
@@ -1037,6 +1361,9 @@ export class GameEngine {
     this.player.dispose();
     this.defenses.dispose();
     this.zombies.dispose();
+    this.composer?.dispose();
+    this.composerTarget?.dispose();
+    this.envTexture?.dispose();
     this.renderer.dispose();
     delete window.__DOOMSDAY_DEBUG__;
   }

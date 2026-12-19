@@ -56,7 +56,6 @@ interface ZombieEntity {
   slowTimer: number;
   attackCooldown: number;
   animPhase: number;
-  // Navigation state
   waypointIdx: number;
   hasEnteredBuilding: boolean;
   isLeaping: boolean;
@@ -86,9 +85,9 @@ interface NPCEntity {
   animPhase: number;
 }
 
-interface TracerFX {
-  line: THREE.Line;
-  mat: THREE.LineBasicMaterial;
+interface TracerBoltFX {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
   life: number;
   maxLife: number;
 }
@@ -125,6 +124,25 @@ const ZOMBIE_STATS: Record<
   juggernaut: { hp: 360, speed: 1.75, damage: 24, barricadeDmg: 48, radius: 0.85, height: 2.6, scrap: 55 },
 };
 
+function createContactShadowTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+    grad.addColorStop(0, 'rgba(0, 0, 0, 0.55)');
+    grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.22)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombatBridge {
   private readonly scene: THREE.Scene;
   private readonly materials: GameMaterialLibrary;
@@ -133,7 +151,7 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
 
   private readonly zombies: ZombieEntity[] = [];
   private readonly npcs: NPCEntity[] = [];
-  private readonly tracers: TracerFX[] = [];
+  private readonly tracers: TracerBoltFX[] = [];
   private readonly lootBursts: LootBurstFX[] = [];
   private readonly spawnQueue: ZombieType[] = [];
 
@@ -145,8 +163,11 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
   private onKillCallback: ((reward: ZombieKillReward) => void) | null = null;
   private onPlayerDamageCallback: ((amount: number) => void) | null = null;
 
+  private readonly tracerGeo: THREE.CylinderGeometry;
+  private readonly contactShadowTex: THREE.CanvasTexture;
+  private readonly shadowMat: THREE.MeshBasicMaterial;
   private readonly scrapGeo = new THREE.BoxGeometry(0.16, 0.12, 0.16);
-  private readonly scrapMat = new THREE.MeshBasicMaterial({ color: 0xffa73b });
+  private readonly scrapMat = new THREE.MeshBasicMaterial({ color: 0xffa73b, toneMapped: false });
   private readonly npcRaycaster = new THREE.Raycaster();
 
   constructor(
@@ -159,6 +180,16 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     this.sound = sound;
     this.root.name = 'zombies-and-npcs-root';
     this.scene.add(this.root);
+
+    this.tracerGeo = new THREE.CylinderGeometry(0.02, 0.032, 1, 6, 1, false);
+    this.tracerGeo.rotateX(Math.PI / 2);
+    this.contactShadowTex = createContactShadowTexture();
+    this.shadowMat = new THREE.MeshBasicMaterial({
+      map: this.contactShadowTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.68,
+    });
 
     // Start with 1 survivor: Maya on Floor 2 Workshop overlooking the street
     this.addNPC(0, 1);
@@ -184,15 +215,18 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     if (this.npcs.length >= NPC_ROSTER.length) return false;
     const idx = this.npcs.length;
     const targetFloor: FloorIndex =
-      assignment === 'split'
-        ? idx === 0
-          ? 1
-          : idx === 1
-            ? 0
-            : 2
-        : assignment;
+      assignment === 'split' ? (idx === 0 ? 1 : idx === 1 ? 0 : 2) : assignment;
     this.addNPC(idx, targetFloor);
     return true;
+  }
+
+  private addShadowDisc(parent: THREE.Group, scale = 1.2): void {
+    const disc = new THREE.Mesh(
+      new THREE.PlaneGeometry(scale, scale).rotateX(-Math.PI / 2),
+      this.shadowMat
+    );
+    disc.position.y = 0.025;
+    parent.add(disc);
   }
 
   private addNPC(rosterIndex: number, floor: FloorIndex): void {
@@ -204,64 +238,75 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     mesh.name = `npc-${info.name.toLowerCase()}`;
     const bodyPivot = new THREE.Group();
     mesh.add(bodyPivot);
+    this.addShadowDisc(mesh, 1.25);
 
     const coatMat = new THREE.MeshStandardMaterial({
-      color: info.role === 'medic' ? 0x2c4252 : info.role === 'engineer' ? 0x3b352c : 0x2b3440,
-      roughness: 0.78,
+      color: info.role === 'medic' ? 0x2c4858 : info.role === 'engineer' ? 0x42382c : 0x2c3645,
+      roughness: 0.72,
+      metalness: 0.16,
     });
-    const cyanArmbandMat = new THREE.MeshBasicMaterial({ color: 0x38e4ff });
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xc89a78, roughness: 0.75 });
+    const cyanHoloMat = new THREE.MeshBasicMaterial({ color: 0x42ebff, toneMapped: false });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xc89a78, roughness: 0.72 });
 
-    // Legs
-    for (const sx of [-0.14, 0.14]) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.85, 0.19), this.materials.darkPolymer);
-      leg.position.set(sx, 0.425, 0);
+    // Sculpted Capsule legs
+    for (const sx of [-0.145, 0.145]) {
+      const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.088, 0.62, 6, 10), this.materials.darkPolymer);
+      leg.position.set(sx, 0.44, 0);
       leg.castShadow = true;
       bodyPivot.add(leg);
     }
 
-    // Torso
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.62, 0.28), coatMat);
+    // Sculpted Torso + Tactical Vest
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.32, 8, 12), coatMat);
+    torso.scale.set(1.08, 1, 0.72);
     torso.position.set(0, 1.18, 0);
     torso.castShadow = true;
-    bodyPivot.add(torso);
+    const vest = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.36, 0.24), this.materials.darkPolymer);
+    vest.position.set(0, 1.22, -0.04);
+    bodyPivot.add(torso, vest);
 
-    // Bright cyan shoulder armbands (unmistakable ally silhouette!)
-    for (const sx of [-0.32, 0.32]) {
-      const band = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.11, 0.24), cyanArmbandMat);
-      band.position.set(sx, 1.38, 0);
+    // Glowing HDR Cyan Holo-Armbands (unmistakable ally silhouette!)
+    for (const sx of [-0.3, 0.3]) {
+      const band = new THREE.Mesh(
+        new THREE.TorusGeometry(0.095, 0.025, 6, 14).rotateX(Math.PI / 2),
+        cyanHoloMat
+      );
+      band.position.set(sx, 1.36, 0);
       bodyPivot.add(band);
     }
 
-    // Head + cyan tactical headset/cap stripe
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.28, 0.28), skinMat);
+    // Sculpted Head + Rounded Tactical Helmet with HDR cyan stripe
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.145, 12, 10), skinMat);
     head.position.set(0, 1.66, 0);
     head.castShadow = true;
-    const cap = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.11, 0.34), this.materials.darkPolymer);
-    cap.position.set(0, 1.81, -0.01);
-    const capStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.04, 0.35), cyanArmbandMat);
-    capStripe.position.set(0, 1.86, -0.01);
-    bodyPivot.add(head, cap, capStripe);
+    const helmet = new THREE.Mesh(
+      new THREE.SphereGeometry(0.175, 14, 12, 0, Math.PI * 2, 0, Math.PI * 0.62),
+      this.materials.darkPolymer
+    );
+    helmet.position.set(0, 1.69, 0.01);
+    const capStripe = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.032, 0.29), cyanHoloMat);
+    capStripe.position.set(0, 1.85, 0);
+    bodyPivot.add(head, helmet, capStripe);
 
     // Left support arm
-    const leftArm = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.48, 0.15), coatMat);
-    leftArm.position.set(-0.33, 1.24, -0.14);
+    const leftArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.34, 6, 8), coatMat);
+    leftArm.position.set(-0.31, 1.22, -0.14);
     leftArm.rotation.x = 0.85;
     bodyPivot.add(leftArm);
 
-    // Right rifle arm
+    // Right rifle arm + HDR cyan optic rifle
     const rightArm = new THREE.Group();
-    rightArm.position.set(0.33, 1.38, 0);
-    const rSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.48, 0.15), coatMat);
+    rightArm.position.set(0.31, 1.36, 0);
+    const rSleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.34, 6, 8), coatMat);
     rSleeve.position.set(0, -0.12, -0.2);
     rSleeve.rotation.x = Math.PI * 0.42;
-    const gun = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.12, 0.62), this.materials.darkPolymer);
+    const gun = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.12, 0.64), this.materials.darkPolymer);
     gun.position.set(0, -0.14, -0.52);
-    const gunCyan = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.04, 0.26), cyanArmbandMat);
-    gunCyan.position.set(0, -0.08, -0.45);
+    const gunCyan = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.035, 0.24), cyanHoloMat);
+    gunCyan.position.set(0, -0.075, -0.46);
     const muzzleAnchor = new THREE.Object3D();
-    muzzleAnchor.position.set(0, -0.12, -0.84);
-    const muzzleLight = new THREE.PointLight(0x38e4ff, 0, 7, 2);
+    muzzleAnchor.position.set(0, -0.12, -0.86);
+    const muzzleLight = new THREE.PointLight(0x3ce8ff, 0, 9, 2);
     muzzleAnchor.add(muzzleLight);
     rightArm.add(rSleeve, gun, gunCyan, muzzleAnchor);
     bodyPivot.add(rightArm);
@@ -304,18 +349,12 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
 
     for (let i = 0; i < totalCount; i++) {
       const r = Math.random();
-      if (this.wave >= 3 && r < 0.14 && i > 2) {
-        this.spawnQueue.push('juggernaut');
-      } else if (this.wave >= 2 && r < 0.34) {
-        this.spawnQueue.push('leaper');
-      } else if (r < 0.52 && this.wave >= 1) {
-        this.spawnQueue.push('climber');
-      } else {
-        this.spawnQueue.push('shambler');
-      }
+      if (this.wave >= 3 && r < 0.14 && i > 2) this.spawnQueue.push('juggernaut');
+      else if (this.wave >= 2 && r < 0.34) this.spawnQueue.push('leaper');
+      else if (r < 0.52 && this.wave >= 1) this.spawnQueue.push('climber');
+      else this.spawnQueue.push('shambler');
     }
 
-    // Guarantee iconic enemy variety on early waves
     if (this.wave === 1 && !this.spawnQueue.includes('climber')) {
       this.spawnQueue[Math.floor(this.spawnQueue.length / 2)] = 'climber';
     }
@@ -328,8 +367,7 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
   }
 
   isWaveCleared(): boolean {
-    if (this.spawnQueue.length > 0) return false;
-    return this.getAliveCount() === 0;
+    return this.spawnQueue.length === 0 && this.getAliveCount() === 0;
   }
 
   getZombiesRemaining(): number {
@@ -338,9 +376,7 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
 
   private getAliveCount(): number {
     let count = 0;
-    for (const z of this.zombies) {
-      if (z.isAlive) count++;
-    }
+    for (const z of this.zombies) if (z.isAlive) count++;
     return count;
   }
 
@@ -349,7 +385,6 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     const waveHpScale = 1 + (this.wave - 1) * 0.14;
     const id = `z-${this.nextEntityId++}`;
 
-    // Pick archetype spawn point
     let spawnPos = new THREE.Vector3(0, 0, 28);
     if (type === 'climber') {
       const sp = CLIMBER_SPAWN_POINTS[Math.floor(Math.random() * CLIMBER_SPAWN_POINTS.length)];
@@ -366,7 +401,6 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     built.mesh.position.copy(spawnPos);
     this.root.add(built.mesh);
 
-    // Choose nearest F1 breach entrance for shamblers/juggernauts
     let bestBreach = 0;
     let bestDist = Infinity;
     for (let i = 0; i < F1_BREACH_TARGETS.length; i++) {
@@ -423,118 +457,165 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     const scale =
       type === 'juggernaut' ? 1.42 : type === 'climber' ? 0.94 : type === 'leaper' ? 0.96 : 1.0;
     bodyPivot.scale.setScalar(scale);
+    this.addShadowDisc(mesh, type === 'juggernaut' ? 2.15 : 1.2);
 
     const skinColor =
       type === 'shambler'
-        ? 0x627358
+        ? 0x617556
         : type === 'climber'
-          ? 0x515c5a
+          ? 0x4b5c5b
           : type === 'leaper'
-            ? 0x6e5b4d
-            : 0x45494f;
+            ? 0x73594a
+            : 0x3e444d;
     const clothColor =
       type === 'shambler'
-        ? 0x35312e
+        ? 0x312c28
         : type === 'climber'
-          ? 0x24282b
+          ? 0x1e2428
           : type === 'leaper'
-            ? 0x382824
-            : 0x22262b;
+            ? 0x36241f
+            : 0x1d2126;
     const eyeColor =
-      type === 'shambler' ? 0xb8ff70 : type === 'climber' ? 0xd9ff38 : type === 'leaper' ? 0xffae24 : 0xff5722;
+      type === 'shambler'
+        ? 0xc2ff6e
+        : type === 'climber'
+          ? 0xe2ff36
+          : type === 'leaper'
+            ? 0xffa624
+            : 0xff4c1a;
 
     const skinMat = new THREE.MeshStandardMaterial({
       color: skinColor,
-      roughness: 0.86,
-      metalness: 0.05,
+      roughness: 0.82,
+      metalness: 0.06,
     });
     const clothMat = new THREE.MeshStandardMaterial({
       color: clothColor,
-      roughness: 0.92,
-      metalness: 0.08,
+      roughness: 0.9,
+      metalness: 0.1,
     });
-    const eyeMat = new THREE.MeshBasicMaterial({ color: eyeColor });
+    const eyeMat = new THREE.MeshBasicMaterial({ color: eyeColor, toneMapped: false });
     const bodyMats = [skinMat, clothMat];
 
-    // Legs
-    const leftLeg = new THREE.Group();
-    leftLeg.position.set(-0.14, 0.82, 0);
-    const lLegMesh = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.82, 0.2), clothMat);
-    lLegMesh.position.y = -0.41;
-    lLegMesh.castShadow = true;
-    leftLeg.add(lLegMesh);
+    // Sculpted gaunt Capsule legs
+    const buildZLeg = (side: -1 | 1) => {
+      const leg = new THREE.Group();
+      leg.position.set(side * 0.145, 0.82, 0);
+      const limb = new THREE.Mesh(new THREE.CapsuleGeometry(0.08, 0.62, 6, 8), clothMat);
+      limb.position.y = -0.4;
+      limb.castShadow = true;
+      leg.add(limb);
+      return leg;
+    };
+    const leftLeg = buildZLeg(-1);
+    const rightLeg = buildZLeg(1);
 
-    const rightLeg = new THREE.Group();
-    rightLeg.position.set(0.14, 0.82, 0);
-    const rLegMesh = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.82, 0.2), clothMat);
-    rLegMesh.position.y = -0.41;
-    rLegMesh.castShadow = true;
-    rightLeg.add(rLegMesh);
-
-    // Torso (slightly hunched forward)
+    // Hunched sculpted torso & spine
     const torso = new THREE.Mesh(
-      new THREE.BoxGeometry(type === 'juggernaut' ? 0.7 : 0.5, 0.68, 0.3),
+      new THREE.CapsuleGeometry(type === 'juggernaut' ? 0.32 : 0.21, 0.36, 8, 12),
       clothMat
     );
-    torso.position.set(0, 1.15, 0.03);
-    torso.rotation.x = type === 'leaper' ? 0.32 : 0.16;
+    torso.scale.set(type === 'juggernaut' ? 1.25 : 1.05, 1, 0.72);
+    torso.position.set(0, 1.15, 0.04);
+    torso.rotation.x = type === 'leaper' ? 0.38 : 0.18;
     torso.castShadow = true;
-    bodyPivot.add(leftLeg, rightLeg, torso);
 
-    // Special archetype silhouettes
+    const hump = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), skinMat);
+    hump.position.set(0, 1.38, -0.09);
+    bodyPivot.add(leftLeg, rightLeg, torso, hump);
+
+    // Archetype signature sculpted details
     if (type === 'juggernaut') {
-      // Heavy welded scrap armor shoulder plates & glowing orange chest reactor core
+      // Welded scrap pauldrons + exposed rebar spikes + molten-orange furnace chest reactor core!
       for (const sx of [-0.46, 0.46]) {
-        const plate = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.26, 0.4), this.materials.scrapMetal);
+        const plate = new THREE.Mesh(
+          new THREE.BoxGeometry(0.28, 0.26, 0.4),
+          this.materials.scrapMetal
+        );
         plate.position.set(sx, 1.4, 0);
         plate.castShadow = true;
-        bodyPivot.add(plate);
+        const spike = new THREE.Mesh(
+          new THREE.ConeGeometry(0.04, 0.24, 6),
+          this.materials.hazardOrange
+        );
+        spike.position.set(sx * 1.1, 1.59, 0);
+        bodyPivot.add(plate, spike);
       }
-      const coreMat = new THREE.MeshBasicMaterial({ color: 0xff6d1a });
-      const core = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.08, 12).rotateX(Math.PI / 2), coreMat);
-      core.position.set(0, 1.18, 0.2);
-      bodyPivot.add(core);
-      const backCore = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.32, 0.18), this.materials.scrapMetal);
-      backCore.position.set(0, 1.24, -0.2);
-      bodyPivot.add(backCore);
+      const coreRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.16, 0.032, 8, 16),
+        this.materials.scrapMetal
+      );
+      coreRing.position.set(0, 1.18, 0.22);
+      const coreMat = new THREE.MeshBasicMaterial({ color: 0xff621a, toneMapped: false });
+      const core = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.145, 0.145, 0.08, 14).rotateX(Math.PI / 2),
+        coreMat
+      );
+      core.position.set(0, 1.18, 0.215);
+      // Twin rear furnace exhaust stacks
+      for (const sx of [-0.18, 0.18]) {
+        const stack = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.055, 0.065, 0.56, 8),
+          this.materials.scrapMetal
+        );
+        stack.position.set(sx, 1.52, -0.24);
+        bodyPivot.add(stack);
+      }
+      bodyPivot.add(coreRing, core);
     } else if (type === 'leaper') {
-      // Jagged dorsal ridge for unmistakable agile stalker read
-      for (let i = 0; i < 3; i++) {
-        const spine = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.18, 0.1), this.materials.hazardOrange);
-        spine.position.set(0, 1.0 + i * 0.16, -0.18 + i * 0.05);
-        spine.rotation.x = -0.35;
+      // Jagged dorsal orange spines for predatory crouch read
+      for (let i = 0; i < 4; i++) {
+        const spine = new THREE.Mesh(
+          new THREE.ConeGeometry(0.042, 0.22, 6),
+          this.materials.hazardOrange
+        );
+        spine.position.set(0, 1.0 + i * 0.15, -0.18 + i * 0.05);
+        spine.rotation.x = -0.55;
         bodyPivot.add(spine);
       }
+    } else if (type === 'shambler') {
+      // Torn hanging jacket flap silhouette
+      const flap = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.28, 0.08), clothMat);
+      flap.position.set(0, 0.85, -0.14);
+      flap.rotation.x = 0.22;
+      bodyPivot.add(flap);
     }
 
-    // Head + glowing eyes
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), skinMat);
-    head.position.set(0, 1.62, 0.08);
-    head.castShadow = true;
-    const eyeGeo = new THREE.BoxGeometry(0.06, 0.045, 0.04);
+    // Tapered cranium + protruding jaw + sunken HDR glowing eyes
+    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.155, 12, 10), skinMat);
+    skull.position.set(0, 1.63, 0.11);
+    skull.scale.set(0.92, 1.04, 1.08);
+    skull.castShadow = true;
+    const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.1, 0.15), skinMat);
+    jaw.position.set(0, 1.52, 0.18);
+    const eyeGeo = new THREE.SphereGeometry(0.032, 8, 8);
     const lEye = new THREE.Mesh(eyeGeo, eyeMat);
-    lEye.position.set(-0.07, 1.65, 0.23);
+    lEye.position.set(-0.062, 1.65, 0.245);
     const rEye = new THREE.Mesh(eyeGeo, eyeMat);
-    rEye.position.set(0.07, 1.65, 0.23);
-    bodyPivot.add(head, lEye, rEye);
+    rEye.position.set(0.062, 1.65, 0.245);
+    bodyPivot.add(skull, jaw, lEye, rEye);
 
-    // Outstretched swaying arms
-    const leftArm = new THREE.Group();
-    leftArm.position.set(-0.34, 1.38, 0.05);
-    const lArmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.56, 0.14), skinMat);
-    lArmMesh.position.set(0, -0.12, 0.22);
-    lArmMesh.rotation.x = -1.25;
-    lArmMesh.castShadow = true;
-    leftArm.add(lArmMesh);
-
-    const rightArm = new THREE.Group();
-    rightArm.position.set(0.34, 1.38, 0.05);
-    const rArmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.56, 0.14), skinMat);
-    rArmMesh.position.set(0, -0.12, 0.22);
-    rArmMesh.rotation.x = -1.25;
-    rArmMesh.castShadow = true;
-    rightArm.add(rArmMesh);
-
+    // Outstretched swaying Capsule arms (with elongated claws on Climbers!)
+    const buildZArm = (side: -1 | 1) => {
+      const arm = new THREE.Group();
+      arm.position.set(side * 0.34, 1.38, 0.06);
+      const limb = new THREE.Mesh(new THREE.CapsuleGeometry(0.062, 0.44, 6, 8), skinMat);
+      limb.position.set(0, -0.12, 0.24);
+      limb.rotation.x = -1.25;
+      limb.castShadow = true;
+      arm.add(limb);
+      if (type === 'climber') {
+        const claw = new THREE.Mesh(
+          new THREE.ConeGeometry(0.032, 0.2, 5).rotateX(Math.PI / 2),
+          this.materials.hazardOrange
+        );
+        claw.position.set(0, -0.2, 0.56);
+        arm.add(claw);
+      }
+      return arm;
+    };
+    const leftArm = buildZArm(-1);
+    const rightArm = buildZArm(1);
     bodyPivot.add(leftArm, rightArm);
 
     return { mesh, bodyPivot, leftArm, rightArm, leftLeg, rightLeg, bodyMats };
@@ -546,13 +627,7 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     const out: DefenseZombieRef[] = [];
     for (const z of this.zombies) {
       if (z.isAlive) {
-        out.push({
-          id: z.id,
-          position: z.position,
-          floor: z.floor,
-          hp: z.hp,
-          isAlive: z.isAlive,
-        });
+        out.push({ id: z.id, position: z.position, floor: z.floor, hp: z.hp, isAlive: z.isAlive });
       }
     }
     return out;
@@ -560,9 +635,7 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
 
   slowZombie(id: string, duration: number): void {
     const z = this.zombies.find((e) => e.id === id);
-    if (z && z.isAlive) {
-      z.slowTimer = Math.max(z.slowTimer, duration);
-    }
+    if (z && z.isAlive) z.slowTimer = Math.max(z.slowTimer, duration);
   }
 
   raycastZombies(
@@ -575,7 +648,6 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
 
     for (const z of this.zombies) {
       if (!z.isAlive) continue;
-      // Approximate zombie capsule with head sphere + body cylinder/sphere check
       const headCenter = new THREE.Vector3(z.position.x, z.position.y + z.height * 0.86, z.position.z);
       const bodyCenter = new THREE.Vector3(z.position.x, z.position.y + z.height * 0.45, z.position.z);
 
@@ -635,10 +707,9 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     z.hitFlashTimer = 0.14;
     for (const m of z.bodyMats) {
       m.emissive.setHex(0xff3d2e);
-      m.emissiveIntensity = 0.75;
+      m.emissiveIntensity = 0.85;
     }
 
-    // Apply horizontal knockback stagger (reduced for juggernaut)
     const kbResist = z.type === 'juggernaut' ? 0.25 : 1.0;
     z.velocity.x += knockbackDir.x * knockbackForce * kbResist;
     z.velocity.z += knockbackDir.z * knockbackForce * kbResist;
@@ -655,8 +726,10 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
       const motors = z.type === 'juggernaut' ? 1 : Math.random() < 0.14 ? 1 : 0;
       const cells = z.type === 'juggernaut' ? 1 : Math.random() < 0.08 ? 1 : 0;
 
-      // Floating scrap burst FX
-      this.spawnLootBurst(z.position.clone().add(new THREE.Vector3(0, 0.9, 0)), z.type === 'juggernaut' ? 7 : 3);
+      this.spawnLootBurst(
+        z.position.clone().add(new THREE.Vector3(0, 0.9, 0)),
+        z.type === 'juggernaut' ? 8 : 3
+      );
 
       if (this.onKillCallback) {
         this.onKillCallback({
@@ -688,13 +761,12 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     for (const z of this.zombies) {
       if (!z.isAlive || ignoreIds.has(z.id)) continue;
       const center = new THREE.Vector3(z.position.x, z.position.y + z.height * 0.5, z.position.z);
-      let t = 0;
-      if (abLenSq > 0.0001) {
-        t = THREE.MathUtils.clamp(center.clone().sub(a).dot(ab) / abLenSq, 0, 1);
-      }
+      const t =
+        abLenSq > 0.0001
+          ? THREE.MathUtils.clamp(center.clone().sub(a).dot(ab) / abLenSq, 0, 1)
+          : 0;
       const closest = a.clone().addScaledVector(ab, t);
-      const dist = closest.distanceTo(center);
-      if (dist <= radius + z.hitRadius) {
+      if (closest.distanceTo(center) <= radius + z.hitRadius) {
         const res = this.damageZombie(z.id, damage, dir, knockbackForce);
         if (res) {
           results.push({
@@ -724,15 +796,12 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
   ): void {
     const clampedDt = Math.min(dt, 0.05);
 
-    // Spawn wave queue during siege
     if (isSiege && this.spawnQueue.length > 0) {
       this.spawnTimer -= clampedDt;
       if (this.spawnTimer <= 0) {
         this.spawnTimer = this.spawnInterval;
         const nextType = this.spawnQueue.shift();
-        if (nextType) {
-          this.spawnZombie(nextType);
-        }
+        if (nextType) this.spawnZombie(nextType);
       }
     }
 
@@ -765,7 +834,6 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
         continue;
       }
 
-      // Hit flash decay
       if (z.hitFlashTimer > 0) {
         z.hitFlashTimer -= dt;
         if (z.hitFlashTimer <= 0) {
@@ -780,13 +848,11 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
       z.attackCooldown = Math.max(0, z.attackCooldown - dt);
       const speedMult = z.slowTimer > 0 ? 0.45 : 1.0;
 
-      // Apply knockback decay
       z.velocity.x *= Math.exp(-8 * dt);
       z.velocity.z *= Math.exp(-8 * dt);
       z.position.x += z.velocity.x * dt;
       z.position.z += z.velocity.z * dt;
 
-      // Archetype-specific navigation
       let targetPt = new THREE.Vector3(playerPos.x, z.position.y, playerPos.z);
       let attackBarricade = false;
       let attackPillar = false;
@@ -805,10 +871,8 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
         const path = FIRE_ESCAPE.climberPath;
         const wp = path[Math.min(z.waypointIdx, path.length - 1)];
         targetPt.set(wp.x, wp.y, wp.z);
-        const dist = z.position.distanceTo(targetPt);
-        if (dist < 0.85) {
+        if (z.position.distanceTo(targetPt) < 0.85) {
           if (z.waypointIdx === 2) {
-            // Arrived at Floor 2 West Fire Escape landing! Check barricade first
             const block = defenses.getBlockingBarricadeAt(z.position, 2.2);
             if (block) {
               attackBarricade = true;
@@ -836,10 +900,8 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
         const path = OVERPASS.leaperPath;
         const wp = path[Math.min(z.waypointIdx, path.length - 1)];
         targetPt.set(wp.x, wp.y, wp.z);
-        const dist = z.position.distanceTo(targetPt);
-        if (dist < 0.95) {
+        if (z.position.distanceTo(targetPt) < 0.95) {
           if (z.waypointIdx >= path.length - 1) {
-            // Check if F2 East overpass breach is barricaded — still leaps onto landing/window!
             z.isLeaping = true;
             z.leapTimer = 0;
             z.leapStart.copy(z.position);
@@ -853,16 +915,12 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
           }
         }
       } else if (!z.hasEnteredBuilding) {
-        // Shambler & Juggernaut funnel smartly toward F1 doorway openings
         const breach = F1_BREACH_TARGETS[z.targetBreachIdx];
         const outsidePt = new THREE.Vector3(breach.outsideX, 0, breach.outsideZ);
         const insidePt = new THREE.Vector3(breach.insideX, 0, breach.insideZ);
-        const distToOutside = Math.hypot(z.position.x - outsidePt.x, z.position.z - outsidePt.z);
-
-        if (distToOutside > 1.35) {
+        if (Math.hypot(z.position.x - outsidePt.x, z.position.z - outsidePt.z) > 1.35) {
           targetPt.copy(outsidePt);
         } else {
-          // Check if a barricade blocks this doorway
           const block = defenses.getBlockingBarricadeAt(outsidePt, 1.9);
           if (block) {
             attackBarricade = true;
@@ -872,7 +930,6 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
               defenses.damageBarricadeAtSocket(block.socketId, z.barricadeDamage);
             }
           } else {
-            // Doorway is open — funnel right inside into the murder-hole kill-box!
             targetPt.copy(insidePt);
             if (Math.hypot(z.position.x - insidePt.x, z.position.z - insidePt.z) < 1.15) {
               z.hasEnteredBuilding = true;
@@ -881,11 +938,9 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
           }
         }
       } else {
-        // Inside building behavior!
         if (z.floor === playerFloor) {
           targetPt.set(playerPos.x, z.position.y, playerPos.z);
         } else if (z.floor === 0) {
-          // Funnel toward the murder-hole center OR attack load-bearing pillars OR climb NE stairs
           const mhCenterX = (MURDER_HOLE.minX + MURDER_HOLE.maxX) * 0.5;
           const mhCenterZ = (MURDER_HOLE.minZ + MURDER_HOLE.maxZ) * 0.5;
           const pillar = world.pillarPositions[z.targetPillarIdx % world.pillarPositions.length];
@@ -899,7 +954,6 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
               }
             }
           } else if (z.targetPillarIdx % 3 === 0 && STAIRS[0]) {
-            // Some shamblers try the NE staircase up to Floor 2!
             const stair = STAIRS[0];
             if (z.position.z > stair.zEnd + 0.5 && Math.abs(z.position.x - 8.0) < 2.2) {
               targetPt.set(8.0, 0, stair.zEnd);
@@ -913,27 +967,30 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
               targetPt.set(8.0, 0, stair.zStart + 0.4);
             }
           } else {
-            // Swarm into the murder-hole kill-box under F2, then chip pillar if nearby
-            targetPt.set(mhCenterX + Math.sin(z.animPhase * 0.4) * 1.4, 0, mhCenterZ + Math.cos(z.animPhase * 0.4) * 1.4);
+            targetPt.set(
+              mhCenterX + Math.sin(z.animPhase * 0.4) * 1.4,
+              0,
+              mhCenterZ + Math.cos(z.animPhase * 0.4) * 1.4
+            );
             if (pillar && Math.hypot(z.position.x - pillar.x, z.position.z - pillar.z) < 1.65) {
               attackPillar = true;
               if (z.attackCooldown <= 0) {
                 z.attackCooldown = 1.4;
                 world.damagePillar(1.2);
               }
-            } else if (Math.hypot(z.position.x - mhCenterX, z.position.z - mhCenterZ) < 2.1 && z.attackCooldown <= 0) {
-              // Chip structural integrity faintly even while bashing floor under player
+            } else if (
+              Math.hypot(z.position.x - mhCenterX, z.position.z - mhCenterZ) < 2.1 &&
+              z.attackCooldown <= 0
+            ) {
               z.attackCooldown = 2.6;
               world.damagePillar(0.6);
             }
           }
         } else {
-          // On Floor 2 or 3: pursue player
           targetPt.set(playerPos.x, z.position.y, playerPos.z);
         }
       }
 
-      // Move toward targetPt
       if (!z.isLeaping && !attackBarricade && !attackPillar) {
         const dx = targetPt.x - z.position.x;
         const dy = targetPt.y - z.position.y;
@@ -943,20 +1000,15 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
           const step = z.speed * speedMult * dt;
           z.position.x += (dx / dLen) * step;
           z.position.z += (dz / dLen) * step;
-          if (z.type === 'climber' || z.type === 'leaper') {
-            z.position.y += (dy / dLen) * step;
-          }
+          if (z.type === 'climber' || z.type === 'leaper') z.position.y += (dy / dLen) * step;
           z.mesh.rotation.y = Math.atan2(dx, dz);
         }
       } else {
         const dx = targetPt.x - z.position.x;
         const dz = targetPt.z - z.position.z;
-        if (Math.hypot(dx, dz) > 0.05) {
-          z.mesh.rotation.y = Math.atan2(dx, dz);
-        }
+        if (Math.hypot(dx, dz) > 0.05) z.mesh.rotation.y = Math.atan2(dx, dz);
       }
 
-      // Soft separation between nearby zombies
       for (let j = i - 1; j >= Math.max(0, i - 12); j--) {
         const other = this.zombies[j];
         if (!other.isAlive || Math.abs(other.position.y - z.position.y) > 1.5) continue;
@@ -966,32 +1018,31 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
         const minSep = (z.hitRadius + other.hitRadius) * 1.1;
         if (dSq > 0.0001 && dSq < minSep * minSep) {
           const d = Math.sqrt(dSq);
-          const push = ((minSep - d) * 0.5) * dt * 5;
+          const push = (minSep - d) * 0.5 * dt * 5;
           z.position.x += (sx / d) * push;
           z.position.z += (sz / d) * push;
         }
       }
 
-      // Melee attack player if within reach
-      const playerDist = z.position.distanceTo(playerPos);
-      if (playerDist < z.hitRadius + 1.05 && Math.abs(z.position.y - playerPos.y) < 1.65) {
-        if (z.attackCooldown <= 0) {
-          z.attackCooldown = 1.0;
-          if (this.onPlayerDamageCallback) {
-            this.onPlayerDamageCallback(z.damage);
-          }
-        }
+      if (
+        z.position.distanceTo(playerPos) < z.hitRadius + 1.05 &&
+        Math.abs(z.position.y - playerPos.y) < 1.65 &&
+        z.attackCooldown <= 0
+      ) {
+        z.attackCooldown = 1.0;
+        if (this.onPlayerDamageCallback) this.onPlayerDamageCallback(z.damage);
       }
 
-      // Shambling gait animation
       z.animPhase += dt * z.speed * speedMult * 2.1;
       z.leftLeg.rotation.x = Math.sin(z.animPhase) * 0.52;
       z.rightLeg.rotation.x = -Math.sin(z.animPhase) * 0.52;
-      const lunge = attackBarricade || attackPillar ? Math.sin(z.animPhase * 3.0) * 0.45 : Math.sin(z.animPhase) * 0.22;
+      const lunge =
+        attackBarricade || attackPillar
+          ? Math.sin(z.animPhase * 3.0) * 0.45
+          : Math.sin(z.animPhase) * 0.22;
       z.leftArm.rotation.x = lunge;
       z.rightArm.rotation.x = -lunge;
       z.bodyPivot.position.y = Math.abs(Math.sin(z.animPhase)) * 0.04;
-
       z.mesh.position.copy(z.position);
     }
   }
@@ -1014,20 +1065,11 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
 
       if (npc.muzzleFlashTimer > 0) {
         npc.muzzleFlashTimer -= dt;
-        if (npc.muzzleFlashTimer <= 0) {
-          npc.muzzleLight.intensity = 0;
-        }
+        if (npc.muzzleFlashTimer <= 0) npc.muzzleLight.intensity = 0;
       }
 
-      // Obey floor assignment
       const desiredFloor: FloorIndex =
-        assignment === 'split'
-          ? i === 0
-            ? 1
-            : i === 1
-              ? 0
-              : 2
-          : assignment;
+        assignment === 'split' ? (i === 0 ? 1 : i === 1 ? 0 : 2) : assignment;
       if (npc.floor !== desiredFloor) {
         npc.floor = desiredFloor;
         const spot = NPC_GUARD_SPOTS[desiredFloor][i % NPC_GUARD_SPOTS[desiredFloor].length];
@@ -1035,16 +1077,13 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
         npc.mesh.position.copy(npc.position);
       }
 
-      // Jax (engineer) repairs damaged barricades 2x faster; Maya/Elena gently repair
       if (npc.repairCooldown <= 0) {
         npc.repairCooldown = npc.role === 'engineer' ? 2.4 : 5.0;
         defenses.repairMostDamagedBarricade(npc.role === 'engineer' ? 18 : 8);
       }
 
-      // Idle subtle breathing
       npc.bodyPivot.position.y = Math.sin(npc.animPhase) * 0.018;
 
-      // Acquire zombie target (prioritize player's cyan laser-painted zombie!)
       const origin = npc.position.clone().add(new THREE.Vector3(0, 1.38, 0));
       let bestTarget: ZombieEntity | null = null;
       let bestScore = Infinity;
@@ -1074,12 +1113,12 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
         const blocked = this.npcRaycaster.intersectObjects(envTargets, true);
         if (blocked.length === 0) {
           npc.fireCooldown = npc.role === 'marksman' ? 0.68 : 0.92;
-          npc.muzzleFlashTimer = 0.05;
-          npc.muzzleLight.intensity = 3.0;
+          npc.muzzleFlashTimer = 0.055;
+          npc.muzzleLight.intensity = 5.2;
 
           const muzzleWorld = new THREE.Vector3();
           npc.muzzleAnchor.getWorldPosition(muzzleWorld);
-          this.spawnTracer(muzzleWorld, aimPos, 0x38e4ff, 0.09);
+          this.spawnTracerBolt(muzzleWorld, aimPos, 0x3ce8ff, 1.15, 0.1);
           this.damageZombie(bestTarget.id, npc.role === 'marksman' ? 30 : 20, dir, 1.8);
         }
       }
@@ -1095,18 +1134,29 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
     return 0;
   }
 
-  private spawnTracer(from: THREE.Vector3, to: THREE.Vector3, color: number, duration: number): void {
-    const geo = new THREE.BufferGeometry().setFromPoints([from.clone(), to.clone()]);
-    const mat = new THREE.LineBasicMaterial({
+  private spawnTracerBolt(
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    color: number,
+    thicknessScale: number,
+    duration: number
+  ): void {
+    const length = Math.max(0.25, from.distanceTo(to));
+    const mat = new THREE.MeshBasicMaterial({
       color,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.96,
       blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
     });
-    const line = new THREE.Line(geo, mat);
-    line.frustumCulled = false;
-    this.scene.add(line);
-    this.tracers.push({ line, mat, life: duration, maxLife: duration });
+    const mesh = new THREE.Mesh(this.tracerGeo, mat);
+    mesh.position.copy(from).lerp(to, 0.5);
+    mesh.lookAt(to);
+    mesh.scale.set(thicknessScale, thicknessScale, length);
+    mesh.frustumCulled = false;
+    this.scene.add(mesh);
+    this.tracers.push({ mesh, mat, life: duration, maxLife: duration });
   }
 
   private spawnLootBurst(pos: THREE.Vector3, count: number): void {
@@ -1132,12 +1182,14 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
       const t = this.tracers[i];
       t.life -= dt;
       if (t.life <= 0) {
-        this.scene.remove(t.line);
-        t.line.geometry.dispose();
+        this.scene.remove(t.mesh);
         t.mat.dispose();
         this.tracers.splice(i, 1);
       } else {
-        t.mat.opacity = (t.life / t.maxLife) * 0.85;
+        const k = t.life / t.maxLife;
+        t.mat.opacity = k * 0.92;
+        t.mesh.scale.x = Math.max(0.2, k);
+        t.mesh.scale.y = Math.max(0.2, k);
       }
     }
 
@@ -1156,8 +1208,6 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
       }
     }
   }
-
-  // ---------- RADAR & X-RAY MARKERS ----------
 
   getRadarBlips(playerPos: THREE.Vector3): Array<{ dx: number; dz: number; floor: FloorIndex; kind: 'zombie' | 'ally' | 'crate' }> {
     const blips: Array<{ dx: number; dz: number; floor: FloorIndex; kind: 'zombie' | 'ally' | 'crate' }> = [];
@@ -1197,38 +1247,29 @@ export class ZombieAndNPCManager implements CombatTargetInterface, DefenseCombat
   }
 
   reset(): void {
-    for (const z of this.zombies) {
-      this.root.remove(z.mesh);
-    }
+    for (const z of this.zombies) this.root.remove(z.mesh);
     this.zombies.length = 0;
     this.spawnQueue.length = 0;
-
-    for (const npc of this.npcs) {
-      this.root.remove(npc.mesh);
-    }
+    for (const npc of this.npcs) this.root.remove(npc.mesh);
     this.npcs.length = 0;
-
     for (const t of this.tracers) {
-      this.scene.remove(t.line);
-      t.line.geometry.dispose();
+      this.scene.remove(t.mesh);
       t.mat.dispose();
     }
     this.tracers.length = 0;
-
-    for (const b of this.lootBursts) {
-      this.scene.remove(b.mesh);
-    }
+    for (const b of this.lootBursts) this.scene.remove(b.mesh);
     this.lootBursts.length = 0;
-
     this.kills = 0;
     this.wave = 1;
-    // Respawn Maya on Floor 2 Workshop
     this.addNPC(0, 1);
   }
 
   dispose(): void {
     this.reset();
     this.scene.remove(this.root);
+    this.tracerGeo.dispose();
+    this.contactShadowTex.dispose();
+    this.shadowMat.dispose();
     this.scrapGeo.dispose();
     this.scrapMat.dispose();
   }

@@ -184,12 +184,17 @@ export class UIManager implements IUIManager {
   private lastInventory: ResourceInventory | null = null;
   private lastBattery = 100;
   private lastNpcCount = 1;
+  private hitMarkerUntil = 0;
+  private activeHitMarkerKind: 'none' | 'hit' | 'crit' | 'kill' = 'none';
 
   // Cached DOM refs
   private titleOverlay!: HTMLElement;
   private hudShell!: HTMLElement;
   private xrayLayer!: HTMLElement;
+  private damageVignette!: HTMLElement;
   private reticle!: HTMLElement;
+  private hitmarker!: HTMLElement;
+  private reticleSnapLabel!: HTMLElement;
   private radarCanvas!: HTMLCanvasElement;
   private radarCtx!: CanvasRenderingContext2D;
   private floorBadgeText!: HTMLElement;
@@ -200,6 +205,7 @@ export class UIManager implements IUIManager {
   private btnStartSiege!: HTMLButtonElement;
   private btnSquadOrders!: HTMLButtonElement;
   private btnMute!: HTMLButtonElement;
+  private btnToggleGfx!: HTMLButtonElement;
   private hpFill!: HTMLElement;
   private hpVal!: HTMLElement;
   private batteryFill!: HTMLElement;
@@ -332,8 +338,9 @@ export class UIManager implements IUIManager {
       <!-- 2. IN-GAME HUD SHELL -->
       <div id="hud-shell" class="hud-shell" hidden>
         <div id="xray-layer" class="xray-layer" aria-hidden="true"></div>
+        <div id="damage-vignette" class="damage-vignette" aria-hidden="true"></div>
 
-        <div id="reticle" class="reticle" data-mode="weapon" aria-hidden="true">
+        <div id="reticle" class="reticle" data-mode="weapon" data-snapped="false" aria-hidden="true">
           <div class="reticle__ring"></div>
           <div class="reticle__tick reticle__tick--n"></div>
           <div class="reticle__tick reticle__tick--s"></div>
@@ -341,6 +348,15 @@ export class UIManager implements IUIManager {
           <div class="reticle__tick reticle__tick--e"></div>
           <div class="reticle__dot"></div>
         </div>
+
+        <div id="hitmarker" class="hitmarker" data-kind="none" aria-hidden="true">
+          <span class="hitmarker__tick hitmarker__tick--nw"></span>
+          <span class="hitmarker__tick hitmarker__tick--ne"></span>
+          <span class="hitmarker__tick hitmarker__tick--sw"></span>
+          <span class="hitmarker__tick hitmarker__tick--se"></span>
+        </div>
+
+        <div id="reticle-snap-label" class="reticle-snap-label" hidden></div>
 
         <!-- Top-Left: Radar & Floor Badge -->
         <div class="hud-top-left">
@@ -371,6 +387,7 @@ export class UIManager implements IUIManager {
         <div class="hud-top-right">
           <button type="button" id="btn-open-printer" class="btn-ghost btn-ghost--orange">[F] Printer</button>
           <button type="button" id="btn-squad-orders" class="btn-ghost">[T] Squad: F2</button>
+          <button type="button" id="btn-toggle-gfx" class="btn-ghost btn-ghost--gfx" data-quality="ultra">GFX: ULTRA</button>
           <button type="button" id="btn-toggle-mute" class="btn-ghost" aria-pressed="false">[M] Audio</button>
           <button type="button" id="btn-open-controls" class="btn-ghost">[H] Controls</button>
         </div>
@@ -578,7 +595,7 @@ export class UIManager implements IUIManager {
         <div class="controls-grid">
           <div class="controls-row"><span>Move</span><span class="controls-keys"><kbd class="kbd-cap">W</kbd><kbd class="kbd-cap">A</kbd><kbd class="kbd-cap">S</kbd><kbd class="kbd-cap">D</kbd></span></div>
           <div class="controls-row"><span>Sprint / Jump</span><span class="controls-keys"><kbd class="kbd-cap">Shift</kbd><kbd class="kbd-cap">Space</kbd></span></div>
-          <div class="controls-row"><span>Fire / Deploy Kit</span><span class="controls-keys"><kbd class="kbd-cap">LMB</kbd></span></div>
+          <div class="controls-row"><span>Fire / Deploy Kit</span><span class="controls-keys"><kbd class="kbd-cap">LMB</kbd><kbd class="kbd-cap">E</kbd></span></div>
           <div class="controls-row"><span>ADS &amp; Cyan Laser</span><span class="controls-keys"><kbd class="kbd-cap">RMB</kbd></span></div>
           <div class="controls-row"><span>Reload Weapon</span><span class="controls-keys"><kbd class="kbd-cap">R</kbd></span></div>
           <div class="controls-row"><span>Weapons &amp; Kits</span><span class="controls-keys"><kbd class="kbd-cap">1</kbd>–<kbd class="kbd-cap">6</kbd></span></div>
@@ -625,7 +642,10 @@ export class UIManager implements IUIManager {
     this.titleOverlay = q('#title-overlay');
     this.hudShell = q('#hud-shell');
     this.xrayLayer = q('#xray-layer');
+    this.damageVignette = q('#damage-vignette');
     this.reticle = q('#reticle');
+    this.hitmarker = q('#hitmarker');
+    this.reticleSnapLabel = q('#reticle-snap-label');
     this.radarCanvas = q<HTMLCanvasElement>('#radar-canvas');
     const ctx = this.radarCanvas.getContext('2d');
     if (!ctx) throw new Error('UIManager: unable to create 2D radar context');
@@ -639,6 +659,7 @@ export class UIManager implements IUIManager {
     this.btnStartSiege = q('#btn-start-siege');
     this.btnSquadOrders = q('#btn-squad-orders');
     this.btnMute = q('#btn-toggle-mute');
+    this.btnToggleGfx = q<HTMLButtonElement>('#btn-toggle-gfx');
 
     this.hpFill = q('#vital-hp-fill');
     this.hpVal = q('#vital-hp-val');
@@ -752,6 +773,13 @@ export class UIManager implements IUIManager {
 
     this.btnStartSiege.addEventListener('click', () => actions.onStartSiegeEarly());
     this.btnSquadOrders.addEventListener('click', () => actions.onCycleNpcAssignment());
+    this.btnToggleGfx.addEventListener('click', () => {
+      const next = actions.onToggleGraphics?.();
+      if (next) {
+        this.btnToggleGfx.dataset.quality = next;
+        this.btnToggleGfx.textContent = next === 'perf' ? 'GFX: PERF' : 'GFX: ULTRA';
+      }
+    });
     this.btnMute.addEventListener('click', () => {
       this.muted = actions.onToggleMute();
       this.btnMute.setAttribute('aria-pressed', String(this.muted));
@@ -982,6 +1010,62 @@ export class UIManager implements IUIManager {
         : 'weapon';
     if (this.reticle.dataset.mode !== mode) {
       this.reticle.dataset.mode = mode;
+    }
+
+    // Kit snap lock-on readout & reticle inward snap
+    const isKitMode = state.activeSlot >= 4;
+    const slotToKit: Partial<Record<HotbarSlot, KitId>> = {
+      4: 'barricade',
+      5: 'sawtrap',
+      6: 'turret',
+    };
+    const activeKit = slotToKit[state.activeSlot];
+    const activeKitCount = activeKit ? (state.inventory.kits[activeKit] ?? 0) : 0;
+    const snapped = isKitMode && Boolean(state.lockedSocketLabel) && activeKitCount > 0;
+    if (this.reticle.dataset.snapped !== String(snapped)) {
+      this.reticle.dataset.snapped = String(snapped);
+    }
+
+    if (isKitMode) {
+      if (state.lockedSocketLabel && activeKitCount > 0) {
+        this.reticleSnapLabel.hidden = false;
+        this.reticleSnapLabel.dataset.tone = 'locked';
+        this.reticleSnapLabel.textContent = `LOCKED: ${state.lockedSocketLabel} · [LMB / E] DEPLOY`;
+      } else if (activeKitCount <= 0) {
+        this.reticleSnapLabel.hidden = false;
+        this.reticleSnapLabel.dataset.tone = 'empty';
+        this.reticleSnapLabel.textContent = 'OUT OF KITS — PRINT ON F2 [F]';
+      } else {
+        this.reticleSnapLabel.hidden = false;
+        this.reticleSnapLabel.dataset.tone = 'warn';
+        this.reticleSnapLabel.textContent = 'NO EMPTY MATCHING SOCKET ON THIS FLOOR — USE WINCH [Z]';
+      }
+    } else {
+      this.reticleSnapLabel.hidden = true;
+    }
+
+    // Dynamic 4-tick hitmarker (hold visible briefly even for single-frame pulses)
+    const nowMs = performance.now();
+    const incomingHit = state.hitMarkerKind ?? 'none';
+    if (incomingHit !== 'none') {
+      this.activeHitMarkerKind = incomingHit;
+      this.hitMarkerUntil = nowMs + (incomingHit === 'kill' ? 250 : 170);
+    } else if (nowMs >= this.hitMarkerUntil && this.activeHitMarkerKind !== 'none') {
+      this.activeHitMarkerKind = 'none';
+    }
+    if (this.hitmarker.dataset.kind !== this.activeHitMarkerKind) {
+      this.hitmarker.dataset.kind = this.activeHitMarkerKind;
+    }
+
+    // Damage vignette edge glow
+    const dmgOpacity = Math.max(0, Math.min(1, state.damageFlash ?? 0));
+    this.damageVignette.style.opacity = dmgOpacity > 0.005 ? dmgOpacity.toFixed(3) : '0';
+
+    // Graphics quality toggle sync
+    const gfx = state.graphicsQuality ?? 'ultra';
+    if (this.btnToggleGfx.dataset.quality !== gfx) {
+      this.btnToggleGfx.dataset.quality = gfx;
+      this.btnToggleGfx.textContent = gfx === 'perf' ? 'GFX: PERF' : 'GFX: ULTRA';
     }
 
     // Floor badge & winch strip

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   DefenseSocket,
+  FloorIndex,
   GameMaterialLibrary,
   ISoundEngine,
   IWorldManager,
@@ -80,9 +81,9 @@ interface TurretInstance extends PlacedDefenseBase {
 
 type PlacedDefense = BarricadeInstance | SawTrapInstance | TurretInstance;
 
-interface TracerFX {
-  line: THREE.Line;
-  mat: THREE.LineBasicMaterial;
+interface TracerBoltFX {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
   life: number;
   maxLife: number;
 }
@@ -103,9 +104,46 @@ const KIT_TO_SOCKET: Record<KitId, SocketType> = {
 const BARRICADE_MAX_HP = 260;
 const TURRET_MAX_AMMO = 45;
 const TURRET_RELOAD_TIME = 3.2;
-const TURRET_FIRE_INTERVAL = 0.2;
-const TURRET_RANGE = 27;
-const TURRET_HALF_CONE_RAD = 0.68; // ~78° total horizontal arc
+const TURRET_FIRE_INTERVAL = 0.19;
+const TURRET_RANGE = 28;
+const TURRET_HALF_CONE_RAD = 0.68;
+
+function createSmartphoneRadarTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#041a24';
+    ctx.fillRect(0, 0, size, size);
+    ctx.strokeStyle = '#38e4ff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(size / 2, size / 2, 52, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(56, 228, 255, 0.45)';
+    ctx.beginPath();
+    ctx.arc(size / 2, size / 2, 30, 0, Math.PI * 2);
+    ctx.moveTo(size / 2, 8);
+    ctx.lineTo(size / 2, size - 8);
+    ctx.moveTo(8, size / 2);
+    ctx.lineTo(size - 8, size / 2);
+    ctx.stroke();
+    // Radar lock reticle
+    ctx.strokeStyle = '#3dff87';
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(46, 46, 36, 36);
+    ctx.fillStyle = '#ff5c45';
+    ctx.beginPath();
+    ctx.arc(size / 2 + 12, size / 2 - 14, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
 
 export class DefenseManager {
   private readonly scene: THREE.Scene;
@@ -115,19 +153,26 @@ export class DefenseManager {
 
   private readonly defenses = new Map<string, PlacedDefense>(); // keyed by socket.id
   private readonly previews: Record<KitId, THREE.Group>;
+  private readonly previewRings: THREE.Mesh[] = [];
+  private readonly turretPreviewHeadPivot: THREE.Group;
   private activePreviewSocket: DefenseSocket | null = null;
   private activePreviewKit: KitId | null = null;
   private elapsedTime = 0;
 
-  // FX
-  private readonly tracers: TracerFX[] = [];
+  // FX & shared assets
+  private readonly tracers: TracerBoltFX[] = [];
   private readonly sparks: SparkFX[] = [];
+  private readonly tracerGeo: THREE.CylinderGeometry;
   private readonly sparkGeo: THREE.BoxGeometry;
   private readonly sparkOrangeMat: THREE.MeshBasicMaterial;
   private readonly sparkYellowMat: THREE.MeshBasicMaterial;
   private readonly previewOrangeMat: THREE.MeshBasicMaterial;
-  private readonly previewAmberMat: THREE.MeshBasicMaterial;
+  private readonly previewGreenMat: THREE.MeshBasicMaterial;
+  private readonly previewCyanMat: THREE.MeshBasicMaterial;
+  private readonly previewWireGreenMat: THREE.LineBasicMaterial;
+  private readonly previewWireCyanMat: THREE.LineBasicMaterial;
   private readonly turretConeMat: THREE.MeshBasicMaterial;
+  private readonly radarScreenTex: THREE.CanvasTexture;
   private readonly raycaster = new THREE.Raycaster();
 
   constructor(
@@ -141,22 +186,47 @@ export class DefenseManager {
     this.worldGroup.name = 'defenses-root';
     this.scene.add(this.worldGroup);
 
-    this.sparkGeo = new THREE.BoxGeometry(0.065, 0.065, 0.065);
-    this.sparkOrangeMat = new THREE.MeshBasicMaterial({ color: 0xff7b29 });
-    this.sparkYellowMat = new THREE.MeshBasicMaterial({ color: 0xffe066 });
-    this.previewOrangeMat = new THREE.MeshBasicMaterial({
-      color: 0xff8c2b,
+    this.tracerGeo = new THREE.CylinderGeometry(0.02, 0.032, 1, 6, 1, false);
+    this.tracerGeo.rotateX(Math.PI / 2);
+    this.sparkGeo = new THREE.BoxGeometry(0.07, 0.07, 0.07);
+    this.sparkOrangeMat = new THREE.MeshBasicMaterial({ color: 0xff8a2b, toneMapped: false });
+    this.sparkYellowMat = new THREE.MeshBasicMaterial({ color: 0xffe875, toneMapped: false });
+
+    this.previewGreenMat = new THREE.MeshBasicMaterial({
+      color: 0x3dff87,
       transparent: true,
-      opacity: 0.42,
-      wireframe: false,
+      opacity: 0.28,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
     });
-    this.previewAmberMat = new THREE.MeshBasicMaterial({
-      color: 0xffbe3b,
+    this.previewCyanMat = new THREE.MeshBasicMaterial({
+      color: 0x3ce8ff,
       transparent: true,
-      opacity: 0.14,
-      side: THREE.DoubleSide,
+      opacity: 0.32,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+    this.previewOrangeMat = new THREE.MeshBasicMaterial({
+      color: 0xff9a2e,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+    this.previewWireGreenMat = new THREE.LineBasicMaterial({
+      color: 0x62ffa0,
+      transparent: true,
+      opacity: 0.92,
+      toneMapped: false,
+    });
+    this.previewWireCyanMat = new THREE.LineBasicMaterial({
+      color: 0x6ef0ff,
+      transparent: true,
+      opacity: 0.92,
+      toneMapped: false,
     });
     this.turretConeMat = new THREE.MeshBasicMaterial({
       color: 0x38d4ff,
@@ -165,12 +235,16 @@ export class DefenseManager {
       side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      toneMapped: false,
     });
+    this.radarScreenTex = createSmartphoneRadarTexture();
 
+    const turretPreview = this.buildTurretPreview();
+    this.turretPreviewHeadPivot = turretPreview.headPivot;
     this.previews = {
       barricade: this.buildBarricadePreview(),
       sawtrap: this.buildSawTrapPreview(),
-      turret: this.buildTurretPreview(),
+      turret: turretPreview.root,
     };
     Object.values(this.previews).forEach((p) => {
       p.visible = false;
@@ -178,27 +252,54 @@ export class DefenseManager {
     });
   }
 
-  // ---------- PREVIEW MESHES ----------
+  private addWireCage(mesh: THREE.Mesh, mat: THREE.LineBasicMaterial): void {
+    const edges = new THREE.EdgesGeometry(mesh.geometry);
+    const wire = new THREE.LineSegments(edges, mat);
+    mesh.add(wire);
+  }
+
+  private buildLockRing(radius: number, color: number): THREE.Mesh {
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(radius * 0.84, radius, 28).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.88,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      })
+    );
+    ring.position.y = 0.06;
+    this.previewRings.push(ring);
+    return ring;
+  }
+
+  // ---------- HOLOGRAM PREVIEW MESHES ----------
 
   private buildBarricadePreview(): THREE.Group {
     const g = new THREE.Group();
-    const mat = this.materials.hologramGreen;
-    // Outer frame
-    const panel = new THREE.Mesh(new THREE.BoxGeometry(2.35, 1.95, 0.18), mat);
+    const panel = new THREE.Mesh(new THREE.BoxGeometry(2.35, 1.95, 0.18), this.previewGreenMat);
     panel.position.y = 0.98;
-    // Iconic glowing green X-frame struts
+    this.addWireCage(panel, this.previewWireGreenMat);
+
     const diagGeo = new THREE.BoxGeometry(2.85, 0.14, 0.24);
-    const diagA = new THREE.Mesh(diagGeo, mat);
+    const diagA = new THREE.Mesh(diagGeo, this.previewGreenMat);
     diagA.position.y = 0.98;
     diagA.rotation.z = 0.66;
-    const diagB = new THREE.Mesh(diagGeo, mat);
+    this.addWireCage(diagA, this.previewWireGreenMat);
+
+    const diagB = new THREE.Mesh(diagGeo, this.previewGreenMat);
     diagB.position.y = 0.98;
     diagB.rotation.z = -0.66;
-    const topBar = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.12, 0.26), mat);
+    this.addWireCage(diagB, this.previewWireGreenMat);
+
+    const topBar = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.12, 0.26), this.previewGreenMat);
     topBar.position.y = 1.95;
-    const botBar = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.14, 0.26), mat);
+    const botBar = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.14, 0.26), this.previewGreenMat);
     botBar.position.y = 0.08;
-    g.add(panel, diagA, diagB, topBar, botBar);
+    g.add(panel, diagA, diagB, topBar, botBar, this.buildLockRing(1.42, 0x3dff87));
     return g;
   }
 
@@ -209,44 +310,48 @@ export class DefenseManager {
       this.previewOrangeMat
     );
     disc.position.y = 0.08;
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(1.5, 0.06, 8, 28).rotateX(Math.PI / 2),
-      this.materials.hologramGreen
-    );
-    ring.position.y = 0.12;
+    this.addWireCage(disc, this.previewWireGreenMat);
+
     const hub = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.32, 0.32, 0.26, 12),
-      this.materials.hologramGreen
+      new THREE.CylinderGeometry(0.32, 0.32, 0.28, 12),
+      this.previewGreenMat
     );
-    hub.position.y = 0.14;
-    g.add(disc, ring, hub);
+    hub.position.y = 0.16;
+    g.add(disc, hub, this.buildLockRing(1.68, 0xffa638));
     return g;
   }
 
-  private buildTurretPreview(): THREE.Group {
-    const g = new THREE.Group();
-    // Turret silhouette
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.36, 0.68), this.materials.hologramCyan);
-    body.position.y = 0.52;
-    const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.06, 0.72, 8).rotateX(Math.PI / 2),
-      this.materials.hologramCyan
-    );
-    barrel.position.set(0, 0.52, -0.52);
+  private buildTurretPreview(): { root: THREE.Group; headPivot: THREE.Group } {
+    const root = new THREE.Group();
+    // Base clamp legs silhouette
     for (const sx of [-0.36, 0.36]) {
       for (const sz of [-0.28, 0.28]) {
-        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.48, 0.09), this.materials.hologramGreen);
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.48, 0.09), this.previewGreenMat);
         leg.position.set(sx, 0.24, sz);
         leg.rotation.z = sx > 0 ? 0.35 : -0.35;
-        g.add(leg);
+        this.addWireCage(leg, this.previewWireGreenMat);
+        root.add(leg);
       }
     }
-    // Translucent cyan-and-amber firing-cone frustum pointing forward (-Z) & slightly down
-    const cone = this.buildFiringConeMesh(14, TURRET_HALF_CONE_RAD, 0.28);
-    cone.position.set(0, 0.5, -0.2);
-    cone.rotation.x = -0.26;
-    g.add(body, barrel, cone);
-    return g;
+
+    // Pitch-matching head pivot so downward cones (murder-hole/roof) angle accurately!
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 0.54, 0);
+
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.34, 0.66), this.previewCyanMat);
+    this.addWireCage(body, this.previewWireCyanMat);
+    const barrel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.055, 0.72, 10).rotateX(Math.PI / 2),
+      this.previewCyanMat
+    );
+    barrel.position.set(0, 0.02, -0.52);
+
+    const cone = this.buildFiringConeMesh(15, TURRET_HALF_CONE_RAD, 1.0);
+    cone.position.set(0, 0, -0.18);
+    headPivot.add(body, barrel, cone);
+
+    root.add(headPivot, this.buildLockRing(0.88, 0x3ce8ff));
+    return { root, headPivot };
   }
 
   private buildFiringConeMesh(length: number, halfAngleRad: number, opacityScale = 1): THREE.Group {
@@ -255,35 +360,39 @@ export class DefenseManager {
     const cyanGeo = new THREE.ConeGeometry(radius, length, 24, 1, true);
     cyanGeo.translate(0, -length * 0.5, 0);
     cyanGeo.rotateX(Math.PI / 2);
+    const inner = new THREE.Mesh(
+      cyanGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x38d4ff,
+        transparent: true,
+        opacity: 0.14 * opacityScale,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      })
+    );
 
-    const cyanMat = new THREE.MeshBasicMaterial({
-      color: 0x38d4ff,
-      transparent: true,
-      opacity: 0.14 * opacityScale,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const inner = new THREE.Mesh(cyanGeo, cyanMat);
-
-    // Amber inner danger core
-    const amberGeo = new THREE.ConeGeometry(radius * 0.55, length * 0.88, 16, 1, true);
+    const amberGeo = new THREE.ConeGeometry(radius * 0.52, length * 0.88, 16, 1, true);
     amberGeo.translate(0, -length * 0.44, 0);
     amberGeo.rotateX(Math.PI / 2);
-    const amberMat = new THREE.MeshBasicMaterial({
-      color: 0xffb338,
-      transparent: true,
-      opacity: 0.11 * opacityScale,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const core = new THREE.Mesh(amberGeo, amberMat);
+    const core = new THREE.Mesh(
+      amberGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xffb338,
+        transparent: true,
+        opacity: 0.12 * opacityScale,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      })
+    );
     coneGroup.add(inner, core);
     return coneGroup;
   }
 
-  // ---------- DEPLOYED MESHES ----------
+  // ---------- DEPLOYED DEFENSE MESHES ----------
 
   private buildBarricadeInstance(socket: DefenseSocket, id: string): BarricadeInstance {
     const root = new THREE.Group();
@@ -291,7 +400,6 @@ export class DefenseManager {
     root.rotation.y = socket.rotationY;
 
     const intactGroup = new THREE.Group();
-    // Bottom corrugated steel blast plate
     const lowerPlate = new THREE.Mesh(
       new THREE.BoxGeometry(2.36, 1.05, 0.2),
       this.materials.scrapMetal
@@ -300,7 +408,6 @@ export class DefenseManager {
     lowerPlate.castShadow = true;
     lowerPlate.receiveShadow = true;
 
-    // Upper steel plate leaving a crisp horizontal firing slit at y in [1.05, 1.38]
     const upperPlate = new THREE.Mesh(
       new THREE.BoxGeometry(2.36, 0.62, 0.18),
       this.materials.scrapMetal
@@ -308,8 +415,8 @@ export class DefenseManager {
     upperPlate.position.set(0, 1.68, 0);
     upperPlate.castShadow = true;
 
-    // Heavy hazard-orange X-frame clamp struts
-    const diagGeo = new THREE.BoxGeometry(2.8, 0.13, 0.28);
+    // Chamfered hazard-orange X-frame clamp struts
+    const diagGeo = new THREE.BoxGeometry(2.8, 0.135, 0.28);
     const d1 = new THREE.Mesh(diagGeo, this.materials.hazardOrange);
     d1.position.set(0, 0.98, 0.02);
     d1.rotation.z = 0.66;
@@ -319,7 +426,7 @@ export class DefenseManager {
     d2.rotation.z = -0.66;
     d2.castShadow = true;
 
-    // Side clamping anchor posts
+    // Heavy hydraulic steel side pistons + anchor clamps
     for (const sx of [-1.14, 1.14]) {
       const post = new THREE.Mesh(
         new THREE.BoxGeometry(0.18, 2.04, 0.34),
@@ -327,22 +434,32 @@ export class DefenseManager {
       );
       post.position.set(sx, 1.02, 0);
       post.castShadow = true;
-      intactGroup.add(post);
+      const piston = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.055, 0.055, 1.6, 10),
+        this.materials.scrapMetal
+      );
+      piston.position.set(sx * 0.92, 0.96, 0.14);
+      const sleeve = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.075, 0.075, 0.62, 10),
+        this.materials.hazardOrange
+      );
+      sleeve.position.set(sx * 0.92, 0.42, 0.14);
+      intactGroup.add(post, piston, sleeve);
     }
 
-    // Glowing HP strip along the top edge
+    // HDR Glowing HP indicator strip along top bar
     const hpBg = new THREE.Mesh(
-      new THREE.BoxGeometry(1.72, 0.1, 0.32),
+      new THREE.BoxGeometry(1.74, 0.11, 0.32),
       this.materials.darkPolymer
     );
-    hpBg.position.set(0, 2.05, 0);
-    const hpBarMat = new THREE.MeshBasicMaterial({ color: 0x3dff87 });
-    const hpBarFill = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.06, 0.34), hpBarMat);
-    hpBarFill.position.set(0, 2.05, 0);
+    hpBg.position.set(0, 2.06, 0);
+    const hpBarMat = new THREE.MeshBasicMaterial({ color: 0x3dff87, toneMapped: false });
+    const hpBarFill = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.065, 0.345), hpBarMat);
+    hpBarFill.position.set(0, 2.06, 0);
 
     intactGroup.add(lowerPlate, upperPlate, d1, d2, hpBg, hpBarFill);
 
-    // Broken remnant (shown when breached)
+    // Broken remnant (shown when breached; player can rebuild right over it!)
     const brokenGroup = new THREE.Group();
     brokenGroup.visible = false;
     const stumpL = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.48, 0.22), this.materials.scrapMetal);
@@ -383,64 +500,71 @@ export class DefenseManager {
     root.position.copy(socket.position);
     root.rotation.y = socket.rotationY;
 
-    // Bolted steel floor plate
     const plate = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.38, 1.46, 0.09, 20),
+      new THREE.CylinderGeometry(1.4, 1.48, 0.095, 24),
       this.materials.scrapMetal
     );
-    plate.position.y = 0.045;
+    plate.position.y = 0.048;
     plate.receiveShadow = true;
 
-    // 4 orange corner clamp brackets
     for (let i = 0; i < 4; i++) {
       const ang = (i * Math.PI) / 2 + Math.PI / 4;
       const clamp = new THREE.Mesh(
-        new THREE.BoxGeometry(0.32, 0.14, 0.22),
+        new THREE.BoxGeometry(0.32, 0.15, 0.24),
         this.materials.hazardOrange
       );
-      clamp.position.set(Math.cos(ang) * 1.24, 0.08, Math.sin(ang) * 1.24);
+      clamp.position.set(Math.cos(ang) * 1.26, 0.085, Math.sin(ang) * 1.26);
       clamp.rotation.y = -ang;
-      root.add(clamp);
+      const bolt = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.045, 0.045, 0.18, 6),
+        this.materials.darkPolymer
+      );
+      bolt.position.set(Math.cos(ang) * 1.26, 0.095, Math.sin(ang) * 1.26);
+      root.add(clamp, bolt);
     }
 
-    // Orange 3D-printed planetary gear housing
+    // Geared planetary motor housing + HDR orange warning halo
     const gearRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.46, 0.08, 8, 18).rotateX(Math.PI / 2),
+      new THREE.TorusGeometry(0.48, 0.085, 8, 20).rotateX(Math.PI / 2),
       this.materials.hazardOrange
     );
-    gearRing.position.y = 0.14;
+    gearRing.position.y = 0.15;
+
+    const warningRing = new THREE.Mesh(
+      new THREE.TorusGeometry(1.38, 0.025, 6, 28).rotateX(Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xff8c24, toneMapped: false })
+    );
+    warningRing.position.y = 0.1;
 
     const motorCap = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.28, 0.34, 0.22, 12),
+      new THREE.CylinderGeometry(0.28, 0.35, 0.24, 14),
       this.materials.darkPolymer
     );
-    motorCap.position.y = 0.16;
+    motorCap.position.y = 0.17;
 
-    // Spinning toothed circular sawblade assembly
     const bladePivot = new THREE.Group();
-    bladePivot.position.y = 0.24;
+    bladePivot.position.y = 0.245;
     const disc = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.22, 1.22, 0.032, 24),
+      new THREE.CylinderGeometry(1.24, 1.24, 0.032, 24),
       this.materials.scrapMetal
     );
     bladePivot.add(disc);
-    const toothGeo = new THREE.BoxGeometry(0.22, 0.035, 0.12);
+    const toothGeo = new THREE.BoxGeometry(0.24, 0.036, 0.12);
     for (let i = 0; i < 16; i++) {
       const a = (i / 16) * Math.PI * 2;
       const tooth = new THREE.Mesh(toothGeo, this.materials.hazardOrange);
-      tooth.position.set(Math.cos(a) * 1.26, 0, Math.sin(a) * 1.26);
+      tooth.position.set(Math.cos(a) * 1.27, 0, Math.sin(a) * 1.27);
       tooth.rotation.y = -a + 0.35;
       bladePivot.add(tooth);
     }
 
-    // Center warning LED
     const led = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.09, 0.09, 0.05, 10),
-      new THREE.MeshBasicMaterial({ color: 0xffaa22 })
+      new THREE.CylinderGeometry(0.095, 0.095, 0.055, 12),
+      new THREE.MeshBasicMaterial({ color: 0xffb82e, toneMapped: false })
     );
-    led.position.y = 0.28;
+    led.position.y = 0.295;
 
-    root.add(plate, gearRing, motorCap, bladePivot, led);
+    root.add(plate, gearRing, warningRing, motorCap, bladePivot, led);
     this.worldGroup.add(root);
 
     return {
@@ -462,109 +586,122 @@ export class DefenseManager {
     const root = new THREE.Group();
     root.position.copy(socket.position);
 
-    // Determine initial base yaw from socket.aimDirection or rotationY
     let initYaw = socket.rotationY;
     let initPitch = -0.22;
     if (socket.aimDirection) {
       const d = socket.aimDirection.clone().normalize();
       initYaw = Math.atan2(-d.x, -d.z);
-      initPitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(d.y, -0.95, 0.6)), -1.15, 0.45);
+      initPitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(d.y, -0.95, 0.65)), -1.15, 0.45);
     }
 
-    // 4 articulated orange-and-black 3D-printed spider legs
+    // 4 riveted articulated orange-and-black 3D-printed spider legs
     for (let i = 0; i < 4; i++) {
       const ang = (i * Math.PI) / 2 + Math.PI / 4;
       const legGroup = new THREE.Group();
       legGroup.rotation.y = ang;
-      const hip = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.11, 0.34), this.materials.hazardOrange);
-      hip.position.set(0, 0.34, 0.18);
+      const hip = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.115, 0.36), this.materials.hazardOrange);
+      hip.position.set(0, 0.35, 0.19);
       hip.rotation.x = 0.28;
       hip.castShadow = true;
-      const knee = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.42, 0.085), this.materials.darkPolymer);
-      knee.position.set(0, 0.18, 0.38);
+      const joint = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.06, 0.06, 0.13, 10).rotateZ(Math.PI / 2),
+        this.materials.scrapMetal
+      );
+      joint.position.set(0, 0.3, 0.34);
+      const knee = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.44, 0.088), this.materials.darkPolymer);
+      knee.position.set(0, 0.18, 0.39);
       knee.rotation.x = -0.35;
       knee.castShadow = true;
-      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.06, 0.16), this.materials.hazardOrange);
-      foot.position.set(0, 0.03, 0.44);
-      legGroup.add(hip, knee, foot);
+      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.065, 0.18), this.materials.hazardOrange);
+      foot.position.set(0, 0.032, 0.46);
+      legGroup.add(hip, joint, knee, foot);
       root.add(legGroup);
     }
 
-    // Center clamp base hub
     const baseHub = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.24, 0.28, 0.18, 12),
+      new THREE.CylinderGeometry(0.25, 0.29, 0.18, 16),
       this.materials.darkPolymer
     );
     baseHub.position.y = 0.34;
     baseHub.castShadow = true;
     root.add(baseHub);
 
-    // Yaw turret servo ring
     const headYawPivot = new THREE.Group();
     headYawPivot.position.y = 0.48;
     headYawPivot.rotation.y = initYaw;
     root.add(headYawPivot);
 
     const servoCollar = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.2, 0.22, 0.12, 12),
+      new THREE.CylinderGeometry(0.205, 0.225, 0.125, 16),
       this.materials.hazardOrange
     );
     headYawPivot.add(servoCollar);
 
-    // Pitch barrel housing (cordless drill motor body + smartphone optical sensor + SMG barrel)
     const barrelPitchPivot = new THREE.Group();
     barrelPitchPivot.position.y = 0.14;
     barrelPitchPivot.rotation.x = initPitch;
     headYawPivot.add(barrelPitchPivot);
 
-    // Orange cordless drill motor housing
+    // Cordless drill motor housing with cooling vents
     const drillBody = new THREE.Mesh(
-      new THREE.BoxGeometry(0.32, 0.24, 0.56),
+      new THREE.BoxGeometry(0.32, 0.24, 0.58),
       this.materials.hazardOrange
     );
     drillBody.castShadow = true;
-    // Black rear battery pack under the motor
+    for (let v = 0; v < 3; v++) {
+      const vent = new THREE.Mesh(
+        new THREE.BoxGeometry(0.34, 0.025, 0.08),
+        this.materials.darkPolymer
+      );
+      vent.position.set(0, 0.02 + v * 0.055, 0.1);
+      barrelPitchPivot.add(vent);
+    }
     const pack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.2, 0.18, 0.22),
+      new THREE.BoxGeometry(0.2, 0.18, 0.24),
       this.materials.darkPolymer
     );
     pack.position.set(0, -0.14, 0.2);
 
-    // Smartphone optical sensor mount on top with glowing screen
+    // Smartphone optical sensor mount with procedural glowing radar CanvasTexture screen!
     const phoneFrame = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.11, 0.045),
+      new THREE.BoxGeometry(0.2, 0.135, 0.045),
       this.materials.darkPolymer
     );
-    phoneFrame.position.set(0, 0.19, -0.14);
-    const sensorMat = new THREE.MeshBasicMaterial({ color: 0x38e4ff });
-    const phoneScreen = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.08, 0.05), sensorMat);
-    phoneScreen.position.set(0, 0.19, -0.145);
+    phoneFrame.position.set(0, 0.2, -0.14);
+    const sensorMat = new THREE.MeshBasicMaterial({
+      map: this.radarScreenTex,
+      color: 0xffffff,
+      toneMapped: false,
+    });
+    const phoneScreen = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.105, 0.052), sensorMat);
+    phoneScreen.position.set(0, 0.2, -0.145);
 
-    // Side ammo drum
     const ammoDrum = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.11, 0.11, 0.12, 12).rotateZ(Math.PI / 2),
+      new THREE.CylinderGeometry(0.115, 0.115, 0.125, 14).rotateZ(Math.PI / 2),
       this.materials.scrapMetal
     );
     ammoDrum.position.set(0.21, -0.02, -0.04);
 
-    // Twin SMG barrel assembly
-    const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.036, 0.042, 0.68, 10).rotateX(Math.PI / 2),
-      this.materials.scrapMetal
-    );
-    barrel.position.set(0, 0.02, -0.52);
+    // Twin SMG barrels + flash hider
+    for (const bx of [-0.045, 0.045]) {
+      const barrel = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.026, 0.032, 0.72, 10).rotateX(Math.PI / 2),
+        this.materials.scrapMetal
+      );
+      barrel.position.set(bx, 0.02, -0.54);
+      barrelPitchPivot.add(barrel);
+    }
     const shroud = new THREE.Mesh(
-      new THREE.BoxGeometry(0.14, 0.14, 0.34),
+      new THREE.BoxGeometry(0.16, 0.13, 0.36),
       this.materials.darkPolymer
     );
     shroud.position.set(0, 0.02, -0.36);
 
     const muzzleAnchor = new THREE.Object3D();
-    muzzleAnchor.position.set(0, 0.02, -0.88);
-    const muzzleLight = new THREE.PointLight(0xffcb5c, 0, 10, 2);
+    muzzleAnchor.position.set(0, 0.02, -0.92);
+    const muzzleLight = new THREE.PointLight(0xffcb5c, 0, 11, 2);
     muzzleAnchor.add(muzzleLight);
 
-    // Faint translucent firing-cone overlay (shown prominently in Engineer Mode)
     const coneMesh = new THREE.Mesh(
       new THREE.ConeGeometry(Math.tan(TURRET_HALF_CONE_RAD) * 14, 14, 20, 1, true)
         .translate(0, -7, 0)
@@ -572,9 +709,9 @@ export class DefenseManager {
       this.turretConeMat
     );
     coneMesh.visible = false;
-    barrelPitchPivot.add(drillBody, pack, phoneFrame, phoneScreen, ammoDrum, barrel, shroud, muzzleAnchor, coneMesh);
+    barrelPitchPivot.add(drillBody, pack, phoneFrame, phoneScreen, ammoDrum, shroud, muzzleAnchor, coneMesh);
 
-    // Physical drooping black/yellow power cable tube running from turret base to socket.powerHubPos
+    // Braided drooping black/yellow power cable tube running to socket.powerHubPos
     let cableMesh: THREE.Mesh | null = null;
     if (socket.powerHubPos) {
       const start = socket.position.clone().add(new THREE.Vector3(0, 0.25, 0));
@@ -586,13 +723,13 @@ export class DefenseManager {
       mid1.y -= sag;
       mid2.y -= sag * 0.8;
       const curve = new THREE.CatmullRomCurve3([start, mid1, mid2, end]);
-      const tubeGeo = new THREE.TubeGeometry(curve, 18, 0.032, 6, false);
+      const tubeGeo = new THREE.TubeGeometry(curve, 20, 0.036, 6, false);
       const cableMat = new THREE.MeshStandardMaterial({
-        color: 0x222629,
-        emissive: 0x3b2c00,
-        emissiveIntensity: 0.45,
-        roughness: 0.62,
-        metalness: 0.25,
+        color: 0x202428,
+        emissive: 0xffb82e,
+        emissiveIntensity: 0.28,
+        roughness: 0.52,
+        metalness: 0.35,
       });
       cableMesh = new THREE.Mesh(tubeGeo, cableMat);
       this.worldGroup.add(cableMesh);
@@ -630,15 +767,28 @@ export class DefenseManager {
     };
   }
 
-  // ---------- PREVIEW & PLACEMENT ----------
+  // ---------- BULLETPROOF SAME-FLOOR PREVIEW & PLACEMENT ----------
+
+  private isSocketEligible(socket: DefenseSocket, kit: KitId): boolean {
+    if (socket.type !== KIT_TO_SOCKET[kit]) return false;
+    if (socket.occupiedById === null) return true;
+    // Allow replacing/rebuilding a broken barricade right in place!
+    if (kit === 'barricade') {
+      const existing = this.defenses.get(socket.id);
+      if (existing && existing.kind === 'barricade' && existing.hp <= 0) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   updatePreview(
     kit: KitId | null,
     playerPos: THREE.Vector3,
     aimRay: { origin: THREE.Vector3; direction: THREE.Vector3 },
-    world: IWorldManager
+    world: IWorldManager,
+    playerFloor?: FloorIndex
   ): DefenseSocket | null {
-    // Hide all previews first
     Object.values(this.previews).forEach((p) => {
       p.visible = false;
     });
@@ -646,36 +796,46 @@ export class DefenseManager {
     this.activePreviewKit = kit;
 
     if (!kit) return null;
-    const targetType = KIT_TO_SOCKET[kit];
 
-    // Pick best unoccupied matching socket nearest to aim ray / player
+    const effectiveFloor: FloorIndex =
+      playerFloor ?? (playerPos.y >= 7.6 ? 2 : playerPos.y >= 3.4 ? 1 : 0);
+
+    // Filter strictly to current floor (plus murder-hole trap right under Floor 2)
+    const candidates: DefenseSocket[] = [];
+    for (const s of world.sockets) {
+      if (!this.isSocketEligible(s, kit)) continue;
+      if (s.floor === effectiveFloor || (effectiveFloor === 1 && kit === 'sawtrap' && s.id === 'trap-f1-murder')) {
+        candidates.push(s);
+      }
+    }
+
+    if (candidates.length === 0) return null;
+
     let bestSocket: DefenseSocket | null = null;
     let bestScore = Infinity;
 
-    for (const s of world.sockets) {
-      if (s.type !== targetType || s.occupiedById !== null) continue;
+    for (const s of candidates) {
       const distToPlayer = s.position.distanceTo(playerPos);
-      if (distToPlayer > 14.5) continue;
+      if (distToPlayer > 22) continue;
 
       const toSocket = s.position.clone().sub(aimRay.origin);
       const proj = toSocket.dot(aimRay.direction);
-      if (proj < 0) continue;
-      const closestPt = aimRay.origin.clone().addScaledVector(aimRay.direction, proj);
+      if (proj < -1.0) continue;
+      const closestPt = aimRay.origin.clone().addScaledVector(aimRay.direction, Math.max(0, proj));
       const rayDist = closestPt.distanceTo(s.position);
 
-      const score = rayDist * 1.9 + distToPlayer * 0.45;
-      if (score < bestScore && rayDist < 7.5) {
+      const score = rayDist * 1.4 + distToPlayer * 0.35;
+      if (rayDist < 10.0 && score < bestScore) {
         bestScore = score;
         bestSocket = s;
       }
     }
 
-    // Fallback: closest unoccupied matching socket within 8.5m of player
+    // Fallback: closest valid matching socket on effectiveFloor within 15m
     if (!bestSocket) {
-      for (const s of world.sockets) {
-        if (s.type !== targetType || s.occupiedById !== null) continue;
+      for (const s of candidates) {
         const d = s.position.distanceTo(playerPos);
-        if (d < 8.5 && d < bestScore) {
+        if (d <= 15 && d < bestScore) {
           bestScore = d;
           bestSocket = s;
         }
@@ -692,6 +852,14 @@ export class DefenseManager {
     if (kit === 'turret' && bestSocket.aimDirection) {
       const d = bestSocket.aimDirection.clone().normalize();
       preview.rotation.y = Math.atan2(-d.x, -d.z);
+      this.turretPreviewHeadPivot.rotation.x = THREE.MathUtils.clamp(
+        Math.asin(THREE.MathUtils.clamp(d.y, -0.95, 0.65)),
+        -1.15,
+        0.45
+      );
+    } else if (kit === 'turret') {
+      preview.rotation.y = bestSocket.rotationY;
+      this.turretPreviewHeadPivot.rotation.x = -0.22;
     } else {
       preview.rotation.y = bestSocket.rotationY;
     }
@@ -699,10 +867,25 @@ export class DefenseManager {
     return bestSocket;
   }
 
+  getPreviewSocket(): DefenseSocket | null {
+    return this.activePreviewSocket;
+  }
+
   tryPlaceAtPreview(kit: KitId): DefenseSocket | null {
     if (!this.activePreviewSocket || this.activePreviewKit !== kit) return null;
     const socket = this.activePreviewSocket;
-    if (socket.occupiedById !== null) return null;
+    if (!this.isSocketEligible(socket, kit)) return null;
+
+    // Cleanly replace broken barricade mesh if rebuilding on a breached socket
+    const existing = this.defenses.get(socket.id);
+    if (existing) {
+      this.worldGroup.remove(existing.mesh);
+      if (existing.kind === 'turret' && existing.cableMesh) {
+        this.worldGroup.remove(existing.cableMesh);
+        existing.cableMesh.geometry.dispose();
+      }
+      this.defenses.delete(socket.id);
+    }
 
     const id = `${kit}-${socket.id}-${Date.now()}`;
     socket.occupiedById = id;
@@ -718,9 +901,8 @@ export class DefenseManager {
 
     this.defenses.set(socket.id, instance);
     this.sound.playDeployKit(kit);
-    this.spawnSparks(socket.position.clone().add(new THREE.Vector3(0, 0.7, 0)), 'orange', 10);
+    this.spawnSparks(socket.position.clone().add(new THREE.Vector3(0, 0.7, 0)), 'orange', 12);
 
-    // Hide preview immediately after placement
     this.previews[kit].visible = false;
     this.activePreviewSocket = null;
     return socket;
@@ -753,7 +935,7 @@ export class DefenseManager {
       def.intactGroup.visible = false;
       def.brokenGroup.visible = true;
       this.sound.playBreachAlarm();
-      this.spawnSparks(def.socket.position.clone().add(new THREE.Vector3(0, 0.9, 0)), 'orange', 14);
+      this.spawnSparks(def.socket.position.clone().add(new THREE.Vector3(0, 0.9, 0)), 'orange', 16);
       return true;
     }
     return false;
@@ -782,7 +964,7 @@ export class DefenseManager {
         if (def.socket.position.distanceTo(pos) <= radius) {
           def.hp = Math.min(def.maxHp, def.hp + amount);
           this.updateBarricadeVisual(def);
-          this.spawnSparks(def.socket.position.clone().add(new THREE.Vector3(0, 1.0, 0)), 'yellow', 4);
+          this.spawnSparks(def.socket.position.clone().add(new THREE.Vector3(0, 1.0, 0)), 'yellow', 5);
           return def.socket.label;
         }
       } else if (def.kind === 'turret' && def.ammo < def.maxAmmo) {
@@ -842,9 +1024,7 @@ export class DefenseManager {
         markers.push({
           id: `breach-${def.socket.id}`,
           kind: 'breach',
-          label: isBroken
-            ? `BREACHED · F${floorNum}`
-            : `UNDER ATTACK · F${floorNum}`,
+          label: isBroken ? `BREACHED · F${floorNum}` : `UNDER ATTACK · F${floorNum}`,
           worldPos: def.socket.position.clone().add(new THREE.Vector3(0, 2.2, 0)),
           floor: def.socket.floor,
           severity: isBroken ? 'critical' : 'warning',
@@ -866,6 +1046,13 @@ export class DefenseManager {
   ): number {
     const clampedDt = Math.min(dt, 0.05);
     this.elapsedTime += clampedDt;
+
+    // Gentle pulse on preview lock-on floor rings
+    const ringScale = 0.96 + Math.sin(this.elapsedTime * 5.2) * 0.06;
+    for (const ring of this.previewRings) {
+      ring.scale.setScalar(ringScale);
+    }
+
     let powerConsumed = 0;
     const aliveZombies = combat.getAliveZombies();
     const envTargets = world.getRaycastTargets();
@@ -897,17 +1084,13 @@ export class DefenseManager {
     zombies: DefenseZombieRef[],
     combat: DefenseCombatBridge
   ): void {
-    trap.bladePivot.rotation.y += dt * 16.5;
-    trap.gearRing.rotation.z -= dt * 4;
+    trap.bladePivot.rotation.y += dt * 17;
+    trap.gearRing.rotation.z -= dt * 4.2;
     trap.sparkTimer -= dt;
 
-    // Tick down per-zombie damage cooldowns
     for (const [zid, t] of trap.hitCooldowns.entries()) {
-      if (t - dt <= 0) {
-        trap.hitCooldowns.delete(zid);
-      } else {
-        trap.hitCooldowns.set(zid, t - dt);
-      }
+      if (t - dt <= 0) trap.hitCooldowns.delete(zid);
+      else trap.hitCooldowns.set(zid, t - dt);
     }
 
     for (const z of zombies) {
@@ -928,7 +1111,7 @@ export class DefenseManager {
             this.spawnSparks(
               z.position.clone().add(new THREE.Vector3(0, 0.35, 0)),
               Math.random() > 0.35 ? 'orange' : 'yellow',
-              6
+              7
             );
           }
         }
@@ -951,9 +1134,7 @@ export class DefenseManager {
 
     if (t.muzzleFlashTimer > 0) {
       t.muzzleFlashTimer -= dt;
-      if (t.muzzleFlashTimer <= 0) {
-        t.muzzleLight.intensity = 0;
-      }
+      if (t.muzzleFlashTimer <= 0) t.muzzleLight.intensity = 0;
     }
 
     const powered = availablePower > 0.5;
@@ -973,7 +1154,6 @@ export class DefenseManager {
       return 0.15 * dt;
     }
 
-    // Idle standby scan
     const baseDir = t.socket.aimDirection
       ? t.socket.aimDirection.clone().normalize()
       : new THREE.Vector3(-Math.sin(t.socket.rotationY), -0.22, -Math.cos(t.socket.rotationY)).normalize();
@@ -999,8 +1179,7 @@ export class DefenseManager {
       }
 
       targetsInCone++;
-      const isPainted = z.id === paintedZombieId;
-      const score = isPainted ? dist * 0.15 : dist;
+      const score = z.id === paintedZombieId ? dist * 0.15 : dist;
       if (score < bestScore) {
         bestScore = score;
         target = z;
@@ -1010,8 +1189,10 @@ export class DefenseManager {
     t.lastTargetsInCone = targetsInCone;
 
     if (!target) {
-      t.sensorMat.color.setHex(0x38e4ff);
-      const sweepYaw = Math.atan2(-baseDir.x, -baseDir.z) + Math.sin(this.elapsedTime * 0.9 + t.socket.position.x) * 0.35;
+      t.sensorMat.color.setHex(0xffffff);
+      const sweepYaw =
+        Math.atan2(-baseDir.x, -baseDir.z) +
+        Math.sin(this.elapsedTime * 0.9 + t.socket.position.x) * 0.35;
       t.yaw = this.lerpAngle(t.yaw, sweepYaw, dt * 2.5);
       t.pitch = THREE.MathUtils.lerp(t.pitch, -0.22, dt * 2.5);
       t.headYawPivot.rotation.y = t.yaw;
@@ -1019,21 +1200,23 @@ export class DefenseManager {
       return 0.05 * dt;
     }
 
-    t.sensorMat.color.setHex(target.id === paintedZombieId ? 0x3dff87 : 0xffaa22);
+    t.sensorMat.color.setHex(target.id === paintedZombieId ? 0x62ffa0 : 0xffd166);
 
     const aimPos = target.position.clone().add(new THREE.Vector3(0, 1.08, 0));
     const dirToTarget = aimPos.clone().sub(origin).normalize();
     const desiredYaw = Math.atan2(-dirToTarget.x, -dirToTarget.z);
-    const desiredPitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(dirToTarget.y, -0.95, 0.65)), -1.15, 0.45);
+    const desiredPitch = THREE.MathUtils.clamp(
+      Math.asin(THREE.MathUtils.clamp(dirToTarget.y, -0.95, 0.65)),
+      -1.15,
+      0.45
+    );
 
     t.yaw = this.lerpAngle(t.yaw, desiredYaw, dt * 9.5);
     t.pitch = THREE.MathUtils.lerp(t.pitch, desiredPitch, dt * 9.5);
     t.headYawPivot.rotation.y = t.yaw;
     t.barrelPitchPivot.rotation.x = t.pitch;
 
-    // Fire when aligned
     if (t.fireCooldown <= 0 && Math.abs(this.angleDiff(t.yaw, desiredYaw)) < 0.25) {
-      // Quick line-of-sight check so turrets don't waste ammo into brick walls
       const distToTarget = origin.distanceTo(aimPos);
       this.raycaster.set(origin, dirToTarget);
       this.raycaster.far = Math.max(0.5, distToTarget - 0.6);
@@ -1041,12 +1224,12 @@ export class DefenseManager {
       if (blocked.length === 0) {
         t.fireCooldown = TURRET_FIRE_INTERVAL;
         t.ammo -= 1;
-        t.muzzleFlashTimer = 0.045;
-        t.muzzleLight.intensity = 4.2;
+        t.muzzleFlashTimer = 0.055;
+        t.muzzleLight.intensity = 6.5;
 
         const muzzleWorld = new THREE.Vector3();
         t.muzzleAnchor.getWorldPosition(muzzleWorld);
-        this.spawnTracer(muzzleWorld, aimPos, 0xffd166, 0.08);
+        this.spawnTracerBolt(muzzleWorld, aimPos, 0xffd05c, 1.05, 0.09);
         combat.damageZombie(target.id, t.damagePerShot, dirToTarget, 2.0);
         this.sound.playTurretFire();
 
@@ -1054,24 +1237,35 @@ export class DefenseManager {
           t.reloading = true;
           t.reloadTimer = TURRET_RELOAD_TIME;
         }
-        return 0.65; // battery draw per shot
+        return 0.65;
       }
     }
     return 0.12 * dt;
   }
 
-  private spawnTracer(from: THREE.Vector3, to: THREE.Vector3, color: number, duration: number): void {
-    const geo = new THREE.BufferGeometry().setFromPoints([from.clone(), to.clone()]);
-    const mat = new THREE.LineBasicMaterial({
+  private spawnTracerBolt(
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    color: number,
+    thicknessScale: number,
+    duration: number
+  ): void {
+    const length = Math.max(0.25, from.distanceTo(to));
+    const mat = new THREE.MeshBasicMaterial({
       color,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.95,
       blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
     });
-    const line = new THREE.Line(geo, mat);
-    line.frustumCulled = false;
-    this.scene.add(line);
-    this.tracers.push({ line, mat, life: duration, maxLife: duration });
+    const mesh = new THREE.Mesh(this.tracerGeo, mat);
+    mesh.position.copy(from).lerp(to, 0.5);
+    mesh.lookAt(to);
+    mesh.scale.set(thicknessScale, thicknessScale, length);
+    mesh.frustumCulled = false;
+    this.scene.add(mesh);
+    this.tracers.push({ mesh, mat, life: duration, maxLife: duration });
   }
 
   private spawnSparks(pos: THREE.Vector3, kind: 'orange' | 'yellow', count: number): void {
@@ -1083,12 +1277,12 @@ export class DefenseManager {
       this.sparks.push({
         mesh,
         vel: new THREE.Vector3(
-          (Math.random() - 0.5) * 6.5,
-          1.2 + Math.random() * 4.2,
-          (Math.random() - 0.5) * 6.5
+          (Math.random() - 0.5) * 6.8,
+          1.4 + Math.random() * 4.5,
+          (Math.random() - 0.5) * 6.8
         ),
-        life: 0.18 + Math.random() * 0.16,
-        maxLife: 0.34,
+        life: 0.2 + Math.random() * 0.16,
+        maxLife: 0.36,
       });
     }
   }
@@ -1098,12 +1292,14 @@ export class DefenseManager {
       const t = this.tracers[i];
       t.life -= dt;
       if (t.life <= 0) {
-        this.scene.remove(t.line);
-        t.line.geometry.dispose();
+        this.scene.remove(t.mesh);
         t.mat.dispose();
         this.tracers.splice(i, 1);
       } else {
-        t.mat.opacity = (t.life / t.maxLife) * 0.88;
+        const k = t.life / t.maxLife;
+        t.mat.opacity = k * 0.92;
+        t.mesh.scale.x = Math.max(0.2, k);
+        t.mesh.scale.y = Math.max(0.2, k);
       }
     }
 
@@ -1143,9 +1339,7 @@ export class DefenseManager {
     }
     this.defenses.clear();
     if (world) {
-      for (const s of world.sockets) {
-        s.occupiedById = null;
-      }
+      for (const s of world.sockets) s.occupiedById = null;
     }
     Object.values(this.previews).forEach((p) => {
       p.visible = false;
@@ -1153,8 +1347,7 @@ export class DefenseManager {
     this.activePreviewSocket = null;
 
     for (const t of this.tracers) {
-      this.scene.remove(t.line);
-      t.line.geometry.dispose();
+      this.scene.remove(t.mesh);
       t.mat.dispose();
     }
     this.tracers.length = 0;
@@ -1168,11 +1361,16 @@ export class DefenseManager {
   dispose(): void {
     this.reset();
     this.scene.remove(this.worldGroup);
+    this.tracerGeo.dispose();
     this.sparkGeo.dispose();
     this.sparkOrangeMat.dispose();
     this.sparkYellowMat.dispose();
     this.previewOrangeMat.dispose();
-    this.previewAmberMat.dispose();
+    this.previewGreenMat.dispose();
+    this.previewCyanMat.dispose();
+    this.previewWireGreenMat.dispose();
+    this.previewWireCyanMat.dispose();
     this.turretConeMat.dispose();
+    this.radarScreenTex.dispose();
   }
 }

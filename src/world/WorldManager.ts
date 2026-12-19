@@ -6,6 +6,7 @@ import {
   GameMaterialLibrary,
   IWorldManager,
   ScavengeCrate,
+  SocketType,
 } from '../types';
 import {
   BATTERY_BANK_POS,
@@ -38,7 +39,7 @@ interface PillarVisual {
 
 interface SpotlightRig {
   pivot: THREE.Group;
-  coneMat: THREE.MeshBasicMaterial;
+  coneMat: THREE.ShaderMaterial;
   baseYaw: number;
   sweepAmp: number;
   speed: number;
@@ -49,6 +50,19 @@ interface SocketVisual {
   socket: DefenseSocket;
   mat: THREE.MeshBasicMaterial;
   ring: THREE.Mesh;
+  beacon: THREE.Mesh;
+  beaconMat: THREE.ShaderMaterial;
+  lockRing: THREE.Mesh;
+  lockRingMat: THREE.MeshBasicMaterial;
+  baseColor: number;
+}
+
+interface FireRig {
+  group: THREE.Group;
+  tongues: THREE.Mesh[];
+  light: THREE.PointLight;
+  phase: number;
+  baseIntensity: number;
 }
 
 export class WorldManager implements IWorldManager {
@@ -68,6 +82,13 @@ export class WorldManager implements IWorldManager {
   private readonly socketVisuals: SocketVisual[] = [];
   private readonly spotlights: SpotlightRig[] = [];
   private readonly hazardLights: THREE.MeshBasicMaterial[] = [];
+  private readonly streetFires: FireRig[] = [];
+  private readonly dustShaftMats: THREE.ShaderMaterial[] = [];
+
+  // Active socket highlight state driven by Engineer Mode
+  private highlightKitType: SocketType | null = null;
+  private highlightFloor: FloorIndex = 1;
+  private highlightLockedId: string | null = null;
 
   // Animated workshop & rooftop elements
   private printerGantryX!: THREE.Group;
@@ -75,6 +96,7 @@ export class WorldManager implements IWorldManager {
   private laserCyanMat!: THREE.MeshBasicMaterial;
   private laserAmberMat!: THREE.MeshBasicMaterial;
   private printedPart!: THREE.Mesh;
+  private printWeldGlow!: THREE.Mesh;
   private winchDrum!: THREE.Mesh;
   private winchHook!: THREE.Group;
   private winchBeaconMats: THREE.MeshBasicMaterial[] = [];
@@ -206,16 +228,63 @@ export class WorldManager implements IWorldManager {
     return mesh;
   }
 
-  /** Sky dome shader + moody dusk-to-night lights */
+  /** Shared Fresnel edge-fading volumetric cone/shaft shader material */
+  private createVolumetricBeamMaterial(
+    colorHex: number,
+    opacity: number,
+    fadePower = 2.1
+  ): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uColor: { value: new THREE.Color(colorHex) },
+        uOpacity: { value: opacity },
+        uFadePower: { value: fadePower },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vUv = uv;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPos.xyz);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform float uOpacity;
+        uniform float uFadePower;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          float fresnel = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), uFadePower);
+          float vFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.52, vUv.y);
+          float alpha = fresnel * vFade * uOpacity;
+          gl_FragColor = vec4(uColor * (1.25 + fresnel * 0.4), alpha);
+        }
+      `,
+    });
+  }
+
+  /** Procedural FBM cloud & moon sky dome shader + moody dusk-to-night shadows & dust shafts */
   private buildSkyAndLighting(): void {
-    const skyGeo = new THREE.SphereGeometry(125, 24, 16);
+    const skyGeo = new THREE.SphereGeometry(128, 32, 20);
     this.skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
       uniforms: {
-        uZenith: { value: new THREE.Color(0x090f1d) },
-        uMid: { value: new THREE.Color(0x1b2438) },
-        uHorizon: { value: new THREE.Color(0x523124) },
+        uTime: { value: 0 },
+        uZenith: { value: new THREE.Color(0x060b16) },
+        uMid: { value: new THREE.Color(0x162138) },
+        uHorizon: { value: new THREE.Color(0x6e311d) },
+        uMoonDir: { value: new THREE.Vector3(-0.46, 0.54, 0.7).normalize() },
       },
       vertexShader: `
         varying vec3 vWorldPos;
@@ -226,14 +295,75 @@ export class WorldManager implements IWorldManager {
         }
       `,
       fragmentShader: `
+        uniform float uTime;
         uniform vec3 uZenith;
         uniform vec3 uMid;
         uniform vec3 uHorizon;
+        uniform vec3 uMoonDir;
         varying vec3 vWorldPos;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i + vec2(0.0, 0.0)), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.52;
+          mat2 m = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = m * p * 2.03;
+            a *= 0.5;
+          }
+          return v;
+        }
+
         void main() {
-          float h = clamp(normalize(vWorldPos).y, -0.1, 1.0);
-          vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.28, max(0.0, h)));
-          col = mix(col, uZenith, smoothstep(0.24, 0.85, max(0.0, h)));
+          vec3 dir = normalize(vWorldPos);
+          float h = clamp(dir.y, -0.1, 1.0);
+
+          // Base twilight gradient with glowing burning-city horizon haze
+          vec3 col = mix(uHorizon, uMid, smoothstep(-0.02, 0.25, max(0.0, h)));
+          col = mix(col, uZenith, smoothstep(0.22, 0.86, max(0.0, h)));
+
+          // Directional distant city fire glow along SE/NW horizon
+          float fireBand = pow(max(0.0, 1.0 - abs(h - 0.03) * 4.5), 2.4);
+          float azGlow = 0.5 + 0.5 * sin(atan(dir.z, dir.x) * 2.0 - 0.7);
+          col += vec3(0.55, 0.16, 0.04) * fireBand * (0.45 + 0.55 * azGlow);
+
+          // Hazy silver-blue moon disk + atmospheric halo
+          float moonDot = max(0.0, dot(dir, uMoonDir));
+          float moonDisk = smoothstep(0.9968, 0.9985, moonDot);
+          float moonHalo = pow(moonDot, 16.0) * 0.42 + pow(moonDot, 128.0) * 0.7;
+          col += vec3(0.68, 0.82, 1.05) * (moonHalo + moonDisk * 1.6);
+
+          // Drifting FBM twilight storm clouds
+          if (dir.y > 0.01) {
+            vec2 cloudUv = dir.xz / (dir.y + 0.24) * 1.45 + vec2(uTime * 0.012, uTime * 0.006);
+            float c = fbm(cloudUv);
+            float c2 = fbm(cloudUv * 2.1 - vec2(uTime * 0.008, 0.0));
+            float density = smoothstep(0.38, 0.78, c * 0.7 + c2 * 0.35);
+            vec3 cloudDark = vec3(0.06, 0.09, 0.15);
+            vec3 cloudLitMoon = vec3(0.32, 0.44, 0.62) * pow(moonDot, 4.0);
+            vec3 cloudLitCity = vec3(0.58, 0.23, 0.09) * fireBand * 0.85;
+            vec3 cloudCol = cloudDark + cloudLitMoon + cloudLitCity;
+            float horizonFade = smoothstep(0.01, 0.18, dir.y);
+            col = mix(col, cloudCol, density * 0.76 * horizonFade);
+          }
+
           gl_FragColor = vec4(col, 1.0);
         }
       `,
@@ -242,68 +372,72 @@ export class WorldManager implements IWorldManager {
     sky.name = 'SkyDome';
     this.group.add(sky);
 
-    // Subtle cool-indigo dusk hemisphere lighting
-    this.hemiLight = new THREE.HemisphereLight(0x6d84ad, 0x2a2019, 0.62);
+    // Cool-indigo dusk hemisphere lighting balanced against warm interior/fire bounces
+    this.hemiLight = new THREE.HemisphereLight(0x7c97c4, 0x302116, 0.66);
     this.group.add(this.hemiLight);
 
-    // Cool moonlight / twilight directional light casting crisp building shadows
-    this.moonLight = new THREE.DirectionalLight(0xaec4eb, 1.05);
-    this.moonLight.position.set(-28, 44, 24);
+    // Crisp moonlight directional key light with tightened shadow frustum (zero acne)
+    this.moonLight = new THREE.DirectionalLight(0xb8d0fa, 1.18);
+    this.moonLight.position.set(-24, 38, 28);
     this.moonLight.castShadow = true;
     this.moonLight.shadow.mapSize.set(2048, 2048);
     this.moonLight.shadow.camera.near = 6;
-    this.moonLight.shadow.camera.far = 110;
-    const sc = 36;
+    this.moonLight.shadow.camera.far = 96;
+    const sc = 28;
     this.moonLight.shadow.camera.left = -sc;
     this.moonLight.shadow.camera.right = sc;
     this.moonLight.shadow.camera.top = sc;
     this.moonLight.shadow.camera.bottom = -sc;
-    this.moonLight.shadow.bias = -0.0005;
+    this.moonLight.shadow.bias = -0.0003;
+    this.moonLight.shadow.normalBias = 0.035;
     this.group.add(this.moonLight);
 
-    // Warm dusky rim fill from East horizon so brick silhouettes read clearly
-    const rimLight = new THREE.DirectionalLight(0xd98045, 0.42);
-    rimLight.position.set(35, 16, -24);
+    // Warm dusky rim fill from East horizon so brick silhouettes & rebar pop cleanly
+    const rimLight = new THREE.DirectionalLight(0xe68443, 0.48);
+    rimLight.position.set(34, 15, -24);
     this.group.add(rimLight);
 
     // Interior warm bulbs (F1 lobby & F2 workshop)
-    const f1Warm = new THREE.PointLight(0xffa952, 24, 20, 1.6);
+    const f1Warm = new THREE.PointLight(0xffa952, 26, 20, 1.55);
     f1Warm.position.set(0, 3.6, 0.5);
     this.group.add(f1Warm);
     this.interiorLights.push(f1Warm);
 
-    const f1DoorEmergency = new THREE.PointLight(0xff6b2b, 14, 14, 1.7);
+    const f1DoorEmergency = new THREE.PointLight(0xff6b2b, 15, 14, 1.65);
     f1DoorEmergency.position.set(0, 3.1, 8.2);
     this.group.add(f1DoorEmergency);
     this.interiorLights.push(f1DoorEmergency);
 
-    const f1NorthLight = new THREE.PointLight(0xff9642, 12, 15, 1.7);
+    const f1NorthLight = new THREE.PointLight(0xff9642, 14, 15, 1.65);
     f1NorthLight.position.set(0, 3.1, -6.5);
     this.group.add(f1NorthLight);
     this.interiorLights.push(f1NorthLight);
 
-    const f2ShopLight = new THREE.PointLight(0xffcf88, 32, 22, 1.5);
+    const f2ShopLight = new THREE.PointLight(0xffcf88, 36, 22, 1.48);
     f2ShopLight.position.set(0, 7.6, -5.6);
     this.group.add(f2ShopLight);
     this.interiorLights.push(f2ShopLight);
 
-    const f2MurderGlow = new THREE.PointLight(0x5ec9ff, 12, 14, 1.8);
+    const f2MurderGlow = new THREE.PointLight(0x47ccff, 14, 14, 1.75);
     f2MurderGlow.position.set(-0.4, 5.2, 0.2);
     this.group.add(f2MurderGlow);
     this.interiorLights.push(f2MurderGlow);
 
-    const f2SouthWarm = new THREE.PointLight(0xff9f4f, 16, 16, 1.6);
+    const f2SouthWarm = new THREE.PointLight(0xffa24f, 18, 16, 1.58);
     f2SouthWarm.position.set(0, 7.4, 6.2);
     this.group.add(f2SouthWarm);
     this.interiorLights.push(f2SouthWarm);
 
-    const f3Warm = new THREE.PointLight(0xffb566, 12, 18, 1.6);
+    const f3Warm = new THREE.PointLight(0xffb566, 14, 18, 1.55);
     f3Warm.position.set(2.2, 10.6, 0.2);
     this.group.add(f3Warm);
     this.interiorLights.push(f3Warm);
 
-    // Subtle hanging ceiling bulb meshes
-    const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffd79a });
+    // Subtle HDR hanging ceiling bulb meshes (bloom softly in ULTRA mode)
+    const bulbMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.75, 1.28, 0.72),
+      toneMapped: false,
+    });
     const cordMat = new THREE.MeshBasicMaterial({ color: 0x16181d });
     const bulbSpots: Array<[number, number, number]> = [
       [0, 3.55, 0.5],
@@ -319,6 +453,24 @@ export class WorldManager implements IWorldManager {
       const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), bulbMat);
       bulb.position.set(bx, by, bz);
       this.group.add(bulb);
+    }
+
+    // Soft warm volumetric dust-beam shaft under the F2 workshop hood lamp
+    const shopShaftMat = this.createVolumetricBeamMaterial(0xffcf88, 0.068, 2.0);
+    const shopShaft = new THREE.Mesh(new THREE.ConeGeometry(2.65, 3.4, 20, 1, true), shopShaftMat);
+    shopShaft.position.set(PRINTER_POS.x, FLOOR_Y[1] + 1.85, PRINTER_POS.z);
+    this.group.add(shopShaft);
+    this.dustShaftMats.push(shopShaftMat);
+
+    // Slanted cool moonlight dust shafts entering broken F2 South windows
+    const moonShaftMat = this.createVolumetricBeamMaterial(0x8bb8ff, 0.042, 2.2);
+    this.dustShaftMats.push(moonShaftMat);
+    for (const wx of [-4.2, 0.0, 4.2]) {
+      const shaft = new THREE.Mesh(new THREE.ConeGeometry(1.75, 5.2, 16, 1, true), moonShaftMat);
+      shaft.position.set(wx + 0.45, FLOOR_Y[1] + 1.45, 7.4);
+      shaft.rotation.x = 0.72;
+      shaft.rotation.z = -0.22;
+      this.group.add(shaft);
     }
   }
 
@@ -640,6 +792,99 @@ export class WorldManager implements IWorldManager {
       this.group.add(lamp);
     }
 
+    // 4 Blazing Scrap Oil Drums & Wrecked Car Engine Fires (HDR bloom flames + wet puddle reflections)
+    const fireSites: Array<{ x: number; z: number; wreckHood?: boolean; phase: number }> = [
+      { x: -11.4, z: 16.0, phase: 0.4 },
+      { x: 11.4, z: 16.6, phase: 1.9 },
+      { x: -15.6, z: 17.5, wreckHood: true, phase: 3.1 },
+      { x: 12.2, z: -13.6, phase: 4.8 },
+    ];
+    const outerFlameMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.4, 0.52, 0.08),
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const innerFlameMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.8, 1.55, 0.35),
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const emberBedMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.1, 0.48, 0.06),
+      toneMapped: false,
+    });
+
+    for (const fs of fireSites) {
+      const fg = new THREE.Group();
+      fg.position.set(fs.x, -0.14, fs.z);
+
+      let baseY = 0.88;
+      if (!fs.wreckHood) {
+        // Rusted burn barrel with glowing ember coals on top
+        const barrel = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.38, 0.42, 0.92, 12),
+          this.rustSteelMat
+        );
+        barrel.position.y = 0.46;
+        barrel.castShadow = true;
+        fg.add(barrel);
+        for (const ry of [0.22, 0.68]) {
+          const rib = new THREE.Mesh(
+            new THREE.TorusGeometry(0.4, 0.025, 6, 12),
+            this.materials.darkPolymer
+          );
+          rib.rotation.x = Math.PI / 2;
+          rib.position.y = ry;
+          fg.add(rib);
+        }
+        const coals = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.08, 10), emberBedMat);
+        coals.position.y = 0.9;
+        fg.add(coals);
+        baseY = 0.92;
+      } else {
+        baseY = 1.05;
+      }
+
+      // Layered HDR flame tongues
+      const tongues: THREE.Mesh[] = [];
+      for (let t = 0; t < 4; t++) {
+        const isInner = t >= 2;
+        const h = isInner ? 0.82 : 1.25;
+        const r = isInner ? 0.2 : 0.34;
+        const cone = new THREE.Mesh(
+          new THREE.ConeGeometry(r, h, 7),
+          isInner ? innerFlameMat : outerFlameMat
+        );
+        cone.position.set(
+          Math.cos(t * 1.7) * 0.12,
+          baseY + h * 0.45,
+          Math.sin(t * 1.9) * 0.12
+        );
+        cone.rotation.z = (t % 2 === 0 ? 1 : -1) * 0.14;
+        fg.add(cone);
+        tongues.push(cone);
+      }
+
+      const fLight = new THREE.PointLight(0xff7722, 22, 18, 1.5);
+      fLight.position.y = baseY + 1.1;
+      fg.add(fLight);
+
+      this.group.add(fg);
+      this.streetFires.push({
+        group: fg,
+        tongues,
+        light: fLight,
+        phase: fs.phase,
+        baseIntensity: fs.wreckHood ? 24 : 18,
+      });
+    }
+
     // Scattered street rubble near overpass and corners
     const rubbleMat = this.concreteDark;
     for (let i = 0; i < 18; i++) {
@@ -889,7 +1134,7 @@ export class WorldManager implements IWorldManager {
       this.addBox(this.group, 0.55, 0.28, 20.4, -10.02, y - 0.02, 0, this.concreteDark, { cast: true });
     }
 
-    // Exterior corner quoins & rusting drainpipe accents
+    // Exterior alternating projecting stone corner quoins
     const corners: Array<[number, number]> = [
       [-10.0, 10.0],
       [10.0, 10.0],
@@ -898,6 +1143,56 @@ export class WorldManager implements IWorldManager {
     ];
     for (const [cx, cz] of corners) {
       this.addBox(this.group, 0.52, 9.6, 0.52, cx, 4.8, cz, this.concreteDark);
+      for (let q = 0; q < 14; q++) {
+        const alt = q % 2 === 0;
+        this.addBox(
+          this.group,
+          alt ? 0.86 : 0.62,
+          0.42,
+          alt ? 0.62 : 0.86,
+          cx + (cx > 0 ? -0.04 : 0.04),
+          0.35 + q * 0.66,
+          cz + (cz > 0 ? -0.04 : 0.04),
+          this.materials.concrete,
+          { cast: false, receive: true }
+        );
+      }
+    }
+
+    // Exposed twisted steel rebar stubs protruding inside fractured breach edges
+    const stubMat = new THREE.MeshStandardMaterial({ color: 0x5c3624, roughness: 0.62, metalness: 0.88 });
+    const rebarSpots: Array<{ x: number; y: number; z: number; rx: number; rz: number }> = [
+      { x: 9.7, y: 2.6, z: 3.0, rx: 0.25, rz: 1.45 },
+      { x: 9.7, y: 1.9, z: 5.4, rx: -0.2, rz: 1.55 },
+      { x: -9.7, y: 2.7, z: 1.3, rx: 0.22, rz: -1.45 },
+      { x: -9.7, y: 2.1, z: 3.7, rx: -0.3, rz: -1.52 },
+      { x: 9.7, y: 6.9, z: 1.5, rx: 0.18, rz: 1.48 },
+      { x: 9.7, y: 6.3, z: 3.5, rx: -0.22, rz: 1.58 },
+    ];
+    for (const rs of rebarSpots) {
+      const stub = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.032, 0.72, 6), stubMat);
+      stub.position.set(rs.x, rs.y, rs.z);
+      stub.rotation.set(rs.rx, 0, rs.rz);
+      this.group.add(stub);
+    }
+
+    // Broken window glass shards resting along window sills catching cool dusk sky reflections
+    const shardMat = new THREE.MeshStandardMaterial({
+      color: 0x7ba5c7,
+      roughness: 0.06,
+      metalness: 0.88,
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+    });
+    for (const wx of [-4.2, 0.0, 4.2]) {
+      const shardL = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.56, 3), shardMat);
+      shardL.position.set(wx - 0.95, FLOOR_Y[1] + 1.18, 9.8);
+      shardL.rotation.set(0.1, 0.3, -0.32);
+      const shardR = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.44, 3), shardMat);
+      shardR.position.set(wx + 0.98, FLOOR_Y[1] + 1.12, 9.8);
+      shardR.rotation.set(-0.08, -0.2, 0.42);
+      this.group.add(shardL, shardR);
     }
 
     // Faded vintage storefront awning frame over South entrance
@@ -1139,9 +1434,15 @@ export class WorldManager implements IWorldManager {
     this.printedPart.position.set(0, baseY + 0.3, 0);
     bench.add(this.printedPart);
 
-    // Animated Dual-Laser Moving Print Gantries (Cyan + Amber)
-    this.laserCyanMat = new THREE.MeshBasicMaterial({ color: 0x38d4ff });
-    this.laserAmberMat = new THREE.MeshBasicMaterial({ color: 0xffa62b });
+    // Animated Dual-Laser Moving Print Gantries (HDR bloom Cyan + Amber!)
+    this.laserCyanMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.28, 1.95, 2.6),
+      toneMapped: false,
+    });
+    this.laserAmberMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.55, 1.35, 0.22),
+      toneMapped: false,
+    });
 
     this.printerGantryX = new THREE.Group();
     this.printerGantryX.position.set(-0.5, baseY + 1.08, 0);
@@ -1150,8 +1451,14 @@ export class WorldManager implements IWorldManager {
     headCyan.position.set(0, -0.14, 0);
     this.printerGantryX.add(headCyan);
     const beamC = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.014, 0.022, 0.72, 6),
-      new THREE.MeshBasicMaterial({ color: 0x38d4ff, transparent: true, opacity: 0.85 })
+      new THREE.CylinderGeometry(0.016, 0.028, 0.72, 8),
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.22, 1.8, 2.5),
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+      })
     );
     beamC.position.set(0, -0.52, 0);
     this.printerGantryX.add(beamC);
@@ -1164,34 +1471,81 @@ export class WorldManager implements IWorldManager {
     headAmber.position.set(0, -0.15, 0);
     this.printerGantryZ.add(headAmber);
     const beamA = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.014, 0.022, 0.8, 6),
-      new THREE.MeshBasicMaterial({ color: 0xffa62b, transparent: true, opacity: 0.85 })
+      new THREE.CylinderGeometry(0.016, 0.028, 0.8, 8),
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(2.45, 1.25, 0.18),
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+      })
     );
     beamA.position.set(0, -0.56, 0);
     this.printerGantryZ.add(beamA);
     bench.add(this.printerGantryZ);
 
+    // Hot glowing laser print-tip weld spark orb
+    this.printWeldGlow = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 10, 8),
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(1.4, 2.1, 2.8),
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+      })
+    );
+    this.printWeldGlow.position.set(0, baseY + 0.56, 0);
+    bench.add(this.printWeldGlow);
+
     // Overhead warm shop hood lamp directly above the fabricator
     this.addBox(bench, 3.1, 0.16, 0.55, 0, 3.32, 0.05, this.rustSteelMat);
     const lampStrip = new THREE.Mesh(
       new THREE.PlaneGeometry(2.8, 0.36),
-      new THREE.MeshBasicMaterial({ color: 0xffe0ad })
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(1.9, 1.48, 0.92),
+        toneMapped: false,
+      })
     );
     lampStrip.rotation.x = Math.PI / 2;
     lampStrip.position.set(0, 3.23, 0.05);
     bench.add(lampStrip);
 
-    // Filament spool holders perched on top rail
+    // Flanged coiled filament spools perched on top rail
     const spoolColors = [0xff6f1f, 0x38d4ff, 0xf2c14e];
     for (let i = 0; i < 3; i++) {
+      const spg = new THREE.Group();
+      spg.position.set(-0.7 + i * 0.7, baseY + frameH + 0.24, -frameD * 0.35);
       const spool = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.22, 0.22, 0.18, 12),
-        new THREE.MeshStandardMaterial({ color: spoolColors[i], roughness: 0.5 })
+        new THREE.CylinderGeometry(0.22, 0.22, 0.18, 16),
+        i === 0
+          ? this.materials.hazardOrange
+          : new THREE.MeshStandardMaterial({ color: spoolColors[i], roughness: 0.42, metalness: 0.18 })
       );
       spool.rotation.z = Math.PI / 2;
-      spool.position.set(-0.7 + i * 0.7, baseY + frameH + 0.24, -frameD * 0.35);
-      bench.add(spool);
+      spg.add(spool);
+      for (const fx of [-0.095, 0.095]) {
+        const flange = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.26, 0.26, 0.024, 16),
+          this.materials.darkPolymer
+        );
+        flange.rotation.z = Math.PI / 2;
+        flange.position.x = fx;
+        spg.add(flange);
+      }
+      bench.add(spg);
     }
+
+    // Extra spare coiled orange filament spools & ammo crates tucked beside bench
+    for (let s = 0; s < 2; s++) {
+      const extraSpool = new THREE.Mesh(
+        new THREE.TorusGeometry(0.2, 0.07, 8, 16),
+        this.materials.hazardOrange
+      );
+      extraSpool.rotation.x = Math.PI / 2;
+      extraSpool.position.set(-1.65, 0.39 + s * 0.13, 0.38);
+      bench.add(extraSpool);
+    }
+    this.addBox(bench, 0.56, 0.32, 0.36, 1.5, 0.46, 0.35, this.rustSteelMat);
+    this.addBox(bench, 0.58, 0.08, 0.38, 1.5, 0.52, 0.35, this.materials.hazardOrange);
 
     this.group.add(bench);
 
@@ -1352,7 +1706,8 @@ export class WorldManager implements IWorldManager {
     this.addBox(this.group, t, 0.72, 3.2, 9.8, ry + 0.36, 2.5, this.localBrickExt, { raycast: true });
     this.addBox(this.group, t, ph, 5.9, 9.8, ry + ph * 0.5, 7.05, this.localBrickExt, { raycast: true });
 
-    // Sandbag clusters crowning parapet rims
+    // Rounded multi-pillow sandbag clusters crowning parapet rims
+    const bagGeo = new THREE.SphereGeometry(0.36, 10, 7);
     const bagSpots: Array<[number, number, number]> = [
       [-5.2, 9.7, 0],
       [-2.0, 9.7, 0],
@@ -1368,12 +1723,19 @@ export class WorldManager implements IWorldManager {
       cluster.position.set(bx, ry + ph, bz);
       cluster.rotation.y = rot;
       for (let i = -1; i <= 1; i++) {
-        const bag = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.22, 0.42), this.sandbagMat);
-        bag.position.set(i * 0.72, 0.11, 0);
+        const bag = new THREE.Mesh(bagGeo, this.sandbagMat);
+        bag.scale.set(1.06, 0.34, 0.62);
+        bag.position.set(i * 0.68, 0.1, (i % 2) * 0.03);
+        bag.rotation.y = i * 0.06;
+        bag.castShadow = true;
+        bag.receiveShadow = true;
         cluster.add(bag);
         if (i !== 1) {
-          const top = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.2, 0.38), this.sandbagMat);
-          top.position.set(i * 0.72 + 0.34, 0.31, 0);
+          const top = new THREE.Mesh(bagGeo, this.sandbagMat);
+          top.scale.set(1.02, 0.32, 0.58);
+          top.position.set(i * 0.68 + 0.34, 0.28, -0.02);
+          top.rotation.y = -i * 0.05;
+          top.castShadow = true;
           cluster.add(top);
         }
       }
@@ -1453,13 +1815,17 @@ export class WorldManager implements IWorldManager {
     }
     this.group.add(barrels);
 
-    // 4 Sweeping Corner Volumetric Spotlight Cones
+    // 4 Sweeping Corner Volumetric Fresnel Spotlight Cones
     const spotConfigs: Array<{ x: number; z: number; yaw: number; amp: number; speed: number; phase: number }> = [
       { x: -9.5, z: 9.5, yaw: -Math.PI * 0.75, amp: 0.42, speed: 0.45, phase: 0.0 },
       { x: 9.5, z: 9.5, yaw: Math.PI * 0.75, amp: 0.44, speed: 0.38, phase: 1.7 },
       { x: -9.5, z: -9.5, yaw: -Math.PI * 0.25, amp: 0.38, speed: 0.42, phase: 3.1 },
       { x: 9.5, z: -9.5, yaw: Math.PI * 0.25, amp: 0.4, speed: 0.5, phase: 4.5 },
     ];
+    const lensMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.2, 1.88, 1.25),
+      toneMapped: false,
+    });
     for (const sc of spotConfigs) {
       const base = new THREE.Group();
       base.position.set(sc.x, ry + ph + 0.05, sc.z);
@@ -1470,27 +1836,24 @@ export class WorldManager implements IWorldManager {
       pivot.rotation.y = sc.yaw;
 
       const lampHead = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.24, 0.28, 0.44, 10),
+        new THREE.CylinderGeometry(0.24, 0.28, 0.44, 12),
         this.materials.darkPolymer
       );
       lampHead.rotation.x = Math.PI * 0.32;
       pivot.add(lampHead);
 
-      // Soft additive volumetric spotlight cone angling down to the dark streets
-      const coneMat = new THREE.MeshBasicMaterial({
-        color: 0xffe4a8,
-        transparent: true,
-        opacity: 0.085,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      });
-      const coneLen = 23.0;
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.22, 12), lensMat);
+      lens.position.set(0, -0.14, 0.22);
+      lens.rotation.x = 0.55;
+      pivot.add(lens);
+
+      // Soft Fresnel edge-fading volumetric searchlight beam
+      const coneMat = this.createVolumetricBeamMaterial(0xffe6b0, 0.16, 2.25);
+      const coneLen = 24.0;
       const cone = new THREE.Mesh(
-        new THREE.ConeGeometry(4.8, coneLen, 16, 1, true),
+        new THREE.ConeGeometry(5.2, coneLen, 24, 1, true),
         coneMat
       );
-      // Point open base away & downward from the roof corner
       cone.position.set(0, -coneLen * 0.34, coneLen * 0.36);
       cone.rotation.x = -Math.PI * 0.74;
       pivot.add(cone);
@@ -1817,6 +2180,41 @@ export class WorldManager implements IWorldManager {
         aimDirection: new THREE.Vector3(0.84, -0.52, 0.12).normalize(),
         powerHubPos: new THREE.Vector3(POWER_HUBS.f3SolarHub.x, POWER_HUBS.f3SolarHub.y, POWER_HUBS.f3SolarHub.z),
       },
+      // 4 EXPANDED TACTICAL SOCKETS (24 TOTAL ACROSS ALL 3 FLOORS)
+      {
+        id: 'barricade-f3-west',
+        type: 'barricade',
+        floor: 2,
+        label: 'F3 Roof West Fire-Escape Access',
+        position: new THREE.Vector3(-9.8, FLOOR_HEIGHTS[2], 2.5),
+        rotationY: -Math.PI / 2,
+      },
+      {
+        id: 'trap-f3-west',
+        type: 'trap',
+        floor: 2,
+        label: 'F3 Roof Fire-Escape Landing',
+        position: new THREE.Vector3(-8.0, FLOOR_HEIGHTS[2], 2.5),
+        rotationY: 0,
+      },
+      {
+        id: 'trap-f2-stairs',
+        type: 'trap',
+        floor: 1,
+        label: 'F2 Top of NE Staircase',
+        position: new THREE.Vector3(7.8, FLOOR_HEIGHTS[1], 1.8),
+        rotationY: 0,
+      },
+      {
+        id: 'turret-f3-nw',
+        type: 'turret',
+        floor: 2,
+        label: 'F3 Roof NW Corner',
+        position: new THREE.Vector3(-9.05, FLOOR_HEIGHTS[2] + 0.78, -9.05),
+        rotationY: -Math.PI * 0.75,
+        aimDirection: new THREE.Vector3(-0.55, -0.52, -0.65).normalize(),
+        powerHubPos: new THREE.Vector3(POWER_HUBS.f3SolarHub.x, POWER_HUBS.f3SolarHub.y, POWER_HUBS.f3SolarHub.z),
+      },
     ];
 
     for (const d of defs) {
@@ -1831,24 +2229,114 @@ export class WorldManager implements IWorldManager {
         transparent: true,
         opacity: 0.55,
         side: THREE.DoubleSide,
+        toneMapped: false,
       });
 
       let ring: THREE.Mesh;
+      let beaconRadius = 0.52;
+      let lockInner = 0.55;
+      let lockOuter = 0.72;
       if (d.type === 'barricade') {
         ring = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 0.52), mat);
         ring.rotation.y = d.rotationY;
         ring.position.set(d.position.x, d.position.y + 0.05, d.position.z);
+        beaconRadius = 0.72;
+        lockInner = 1.05;
+        lockOuter = 1.3;
       } else if (d.type === 'trap') {
-        ring = new THREE.Mesh(new THREE.RingGeometry(0.75, 0.94, 20), mat);
+        ring = new THREE.Mesh(new THREE.RingGeometry(0.75, 0.96, 24), mat);
         ring.rotation.x = -Math.PI / 2;
         ring.position.set(d.position.x, d.position.y + 0.04, d.position.z);
+        beaconRadius = 0.78;
+        lockInner = 0.92;
+        lockOuter = 1.16;
       } else {
-        ring = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.42, 16), mat);
+        ring = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.44, 20), mat);
         ring.rotation.x = -Math.PI / 2;
         ring.position.set(d.position.x, d.position.y + 0.04, d.position.z);
+        beaconRadius = 0.36;
+        lockInner = 0.44;
+        lockOuter = 0.62;
       }
       this.group.add(ring);
-      this.socketVisuals.push({ socket: sock, mat, ring });
+
+      // Tall 2.2m vertical holographic beacon pillar (hidden outside Engineer Mode)
+      const beaconMat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uColor: { value: new THREE.Color(color) },
+          uTime: { value: 0 },
+          uIntensity: { value: 0.75 },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+          void main() {
+            vUv = uv;
+            vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+            vNormalView = normalize(normalMatrix * normal);
+            vViewDir = normalize(-mvPos.xyz);
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uColor;
+          uniform float uTime;
+          uniform float uIntensity;
+          varying vec2 vUv;
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+          void main() {
+            float fresnel = pow(1.0 - abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.6);
+            float scan = 0.62 + 0.38 * sin(vUv.y * 38.0 - uTime * 6.5);
+            float vFade = smoothstep(0.0, 0.08, vUv.y) * smoothstep(1.0, 0.12, vUv.y);
+            float alpha = (0.28 + fresnel * 0.72) * scan * vFade * uIntensity;
+            gl_FragColor = vec4(uColor * (1.2 + uIntensity * 0.85), alpha);
+          }
+        `,
+      });
+      const beaconH = d.type === 'turret' ? 1.85 : 2.2;
+      const beacon = new THREE.Mesh(
+        new THREE.CylinderGeometry(beaconRadius * 0.88, beaconRadius, beaconH, 20, 1, true),
+        beaconMat
+      );
+      beacon.position.set(d.position.x, d.position.y + beaconH * 0.5, d.position.z);
+      beacon.visible = false;
+      this.group.add(beacon);
+
+      // Animated high-intensity HDR lock-on ground ring (visible when targeted/locked)
+      const lockRingMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(color).multiplyScalar(1.85),
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      const lockRing = new THREE.Mesh(
+        new THREE.RingGeometry(lockInner, lockOuter, 28),
+        lockRingMat
+      );
+      lockRing.rotation.x = -Math.PI / 2;
+      lockRing.position.set(d.position.x, d.position.y + 0.065, d.position.z);
+      lockRing.visible = false;
+      this.group.add(lockRing);
+
+      this.socketVisuals.push({
+        socket: sock,
+        mat,
+        ring,
+        beacon,
+        beaconMat,
+        lockRing,
+        lockRingMat,
+        baseColor: color,
+      });
     }
   }
 
@@ -1899,22 +2387,36 @@ export class WorldManager implements IWorldManager {
     this.group.add(this.ashPoints);
   }
 
+  public setSocketHighlight(
+    kitType: SocketType | null,
+    playerFloor: FloorIndex,
+    lockedSocketId: string | null
+  ): void {
+    this.highlightKitType = kitType;
+    this.highlightFloor = playerFloor;
+    this.highlightLockedId = lockedSocketId;
+  }
+
   public update(dt: number, isSiege: boolean, timeOfDay01: number, playerPos: THREE.Vector3): void {
     this.elapsed += dt;
     this.materials.update(dt);
 
-    // Dual-laser 3D fabricator animated gantry sweep
+    // Dual-laser 3D fabricator animated gantry sweep + HDR weld glow orb
     if (this.printerGantryX && this.printerGantryZ) {
       const speed = isSiege ? 2.8 : 1.65;
-      this.printerGantryX.position.x = Math.sin(this.elapsed * speed) * 0.72;
-      this.printerGantryZ.position.z = Math.cos(this.elapsed * speed * 1.17) * 0.34;
-      this.laserCyanMat.color.setHex(
-        Math.sin(this.elapsed * 18) > -0.2 ? 0x38d4ff : 0x1680b0
-      );
-      this.laserAmberMat.color.setHex(
-        Math.cos(this.elapsed * 15) > -0.2 ? 0xffa62b : 0xb05a10
-      );
+      const gx = Math.sin(this.elapsed * speed) * 0.72;
+      const gz = Math.cos(this.elapsed * speed * 1.17) * 0.34;
+      this.printerGantryX.position.x = gx;
+      this.printerGantryZ.position.z = gz;
+      const cBoost = Math.sin(this.elapsed * 18) > -0.2 ? 1.0 : 0.45;
+      const aBoost = Math.cos(this.elapsed * 15) > -0.2 ? 1.0 : 0.45;
+      this.laserCyanMat.color.setRGB(0.28 * cBoost, 1.95 * cBoost, 2.6 * cBoost);
+      this.laserAmberMat.color.setRGB(2.55 * aBoost, 1.35 * aBoost, 0.22 * aBoost);
       this.printedPart.scale.y = 0.68 + 0.32 * (0.5 + 0.5 * Math.sin(this.elapsed * 0.55));
+      if (this.printWeldGlow) {
+        this.printWeldGlow.position.set(gx * 0.5, 1.56 + 0.14 * Math.sin(this.elapsed * 0.55), gz * 0.5);
+        this.printWeldGlow.scale.setScalar(0.8 + 0.45 * Math.abs(Math.sin(this.elapsed * 22)));
+      }
     }
 
     // Winch drum spin & traveling hook gentle bob
@@ -1943,11 +2445,11 @@ export class WorldManager implements IWorldManager {
       );
     }
 
-    // Sweeping corner volumetric spotlights
+    // Sweeping corner volumetric Fresnel spotlights
     for (const sp of this.spotlights) {
       sp.pivot.rotation.y =
         sp.baseYaw + Math.sin(this.elapsed * sp.speed + sp.phase) * sp.sweepAmp;
-      sp.coneMat.opacity = isSiege ? 0.115 : 0.08;
+      sp.coneMat.uniforms.uOpacity.value = isSiege ? 0.2 : 0.145;
     }
 
     // Flickering car hazard beacons
@@ -1956,13 +2458,66 @@ export class WorldManager implements IWorldManager {
       hm.color.setHex(hazardOn ? 0xff9224 : 0x3b1f07);
     }
 
-    // Subtle socket anchor pulse (brighter when empty so players spot placement zones)
+    // Animate 4 blazing street oil-drum / wreck fires (flames + PointLight bounce on wet puddles)
+    for (const f of this.streetFires) {
+      const flicker =
+        0.82 +
+        0.22 * Math.sin(this.elapsed * 9.5 + f.phase) +
+        0.1 * Math.cos(this.elapsed * 17.3 + f.phase * 1.4);
+      f.light.intensity = f.baseIntensity * flicker;
+      for (let i = 0; i < f.tongues.length; i++) {
+        const tg = f.tongues[i];
+        const sY = 0.8 + 0.35 * Math.sin(this.elapsed * (11 + i * 2.3) + f.phase + i);
+        const sXZ = 0.86 + 0.18 * Math.cos(this.elapsed * (8.5 + i * 1.7) + f.phase);
+        tg.scale.set(sXZ, sY, sXZ);
+        tg.rotation.z = Math.sin(this.elapsed * 7.2 + f.phase + i) * 0.2;
+      }
+    }
+
+    // Socket anchors + unmistakable Engineer Mode holographic beacon pillars & lock-on ring
     for (const sv of this.socketVisuals) {
-      if (sv.socket.occupiedById) {
+      const isOccupied = sv.socket.occupiedById !== null;
+      const isLocked = sv.socket.id === this.highlightLockedId;
+      const matchesKit =
+        this.highlightKitType !== null && sv.socket.type === this.highlightKitType;
+      const onTargetFloor =
+        sv.socket.floor === this.highlightFloor ||
+        (this.highlightFloor === 1 && sv.socket.id === 'trap-f1-murder' && this.highlightKitType === 'trap');
+
+      if (isOccupied && !isLocked) {
         sv.ring.visible = false;
+        sv.beacon.visible = false;
+        sv.lockRing.visible = false;
+        continue;
+      }
+
+      sv.ring.visible = true;
+      sv.beaconMat.uniforms.uTime.value = this.elapsed;
+
+      if (matchesKit && onTargetFloor) {
+        // Engineer Mode: tall pulsing holographic beacon pillar so every valid slot pops!
+        sv.beacon.visible = true;
+        if (isLocked) {
+          sv.beaconMat.uniforms.uColor.value.setHex(
+            sv.socket.type === 'trap' ? 0xffb347 : sv.socket.type === 'turret' ? 0x5ae6ff : 0x52ff9b
+          );
+          sv.beaconMat.uniforms.uIntensity.value = 1.45 + 0.35 * Math.sin(this.elapsed * 8.0);
+          sv.mat.opacity = 0.96;
+          sv.lockRing.visible = true;
+          const expand = 1.0 + 0.16 * Math.sin(this.elapsed * 6.0);
+          sv.lockRing.scale.setScalar(expand);
+          sv.lockRingMat.opacity = 0.72 + 0.26 * Math.sin(this.elapsed * 6.0);
+        } else {
+          sv.beaconMat.uniforms.uColor.value.setHex(sv.baseColor);
+          sv.beaconMat.uniforms.uIntensity.value = 0.58 + 0.24 * Math.sin(this.elapsed * 3.8 + sv.socket.position.x);
+          sv.mat.opacity = 0.65 + 0.25 * Math.sin(this.elapsed * 4.0 + sv.socket.position.z);
+          sv.lockRing.visible = false;
+        }
       } else {
-        sv.ring.visible = true;
-        sv.mat.opacity = 0.36 + 0.24 * Math.sin(this.elapsed * 2.8 + sv.socket.position.x);
+        // Combat Mode (or non-matching socket): clean low-profile anchor bracket only
+        sv.beacon.visible = false;
+        sv.lockRing.visible = false;
+        sv.mat.opacity = this.highlightKitType ? 0.18 : 0.36 + 0.2 * Math.sin(this.elapsed * 2.8 + sv.socket.position.x);
       }
     }
 
@@ -2025,18 +2580,19 @@ export class WorldManager implements IWorldManager {
       }
     }
 
-    // Subtle dusk-to-deep-night mood shift driven by timeOfDay01
-    const dusk = Math.max(0, Math.min(1, 1 - timeOfDay01 * 0.6));
+    // Subtle dusk-to-deep-night mood shift driven by timeOfDay01 + animated storm clouds
+    const dusk = Math.max(0, Math.min(1, 1 - timeOfDay01 * 0.55));
+    this.skyMat.uniforms.uTime.value = this.elapsed;
     this.skyMat.uniforms.uHorizon.value.setRGB(
-      0.16 + dusk * 0.24,
-      0.11 + dusk * 0.11,
-      0.12 + dusk * 0.04
+      0.2 + dusk * 0.28,
+      0.11 + dusk * 0.12,
+      0.12 + dusk * 0.03
     );
-    this.moonLight.intensity = 0.85 + dusk * 0.32;
-    this.hemiLight.intensity = 0.5 + dusk * 0.2;
+    this.moonLight.intensity = 0.96 + dusk * 0.32;
+    this.hemiLight.intensity = 0.54 + dusk * 0.2;
     const lightFlicker = isSiege ? 0.92 + 0.08 * Math.sin(this.elapsed * 11.0) : 1.0;
     for (let i = 0; i < this.interiorLights.length; i++) {
-      const base = i === 3 ? 32 : i === 0 ? 24 : 14;
+      const base = i === 3 ? 36 : i === 0 ? 26 : 15;
       this.interiorLights[i].intensity = base * lightFlicker;
     }
   }

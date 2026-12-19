@@ -74,6 +74,10 @@ export interface HUDState {
   activeTurretStatus: { name: string; ammoPct: number; targets: number } | null;
   radarBlips: Array<{ dx: number; dz: number; floor: FloorIndex; kind: 'zombie' | 'ally' | 'crate' }>;
   xrayMarkers: XRayMarker[];
+  lockedSocketLabel?: string | null;
+  hitMarkerKind?: 'none' | 'hit' | 'crit' | 'kill';
+  damageFlash?: number;
+  graphicsQuality?: 'ultra' | 'perf';
 }
 
 export interface GameMaterialLibrary {
@@ -122,6 +126,7 @@ export interface IWorldManager {
   collectNearbyCrate(playerPos: THREE.Vector3): ScavengeCrate | null;
   spawnWaveCrates(wave: number): void;
   getRaycastTargets(): THREE.Object3D[];
+  setSocketHighlight?(kitType: SocketType | null, playerFloor: FloorIndex, lockedSocketId: string | null): void;
 }
 
 export interface UIActions {
@@ -136,6 +141,7 @@ export interface UIActions {
   onStartSiegeEarly(): void;
   onToggleMute(): boolean;
   onRestart(): void;
+  onToggleGraphics?(): 'ultra' | 'perf';
 }
 
 export interface IUIManager {

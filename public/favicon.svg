@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#17202b" />
+      <stop offset="100%" stop-color="#0b0f14" />
+    </linearGradient>
+    <linearGradient id="orangeGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff8c2b" />
+      <stop offset="100%" stop-color="#e55a07" />
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="1.4" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Carbon slate industrial plate -->
+  <rect x="2" y="2" width="60" height="60" rx="12" fill="url(#bgGrad)" stroke="#2b3746" stroke-width="2" />
+
+  <!-- Corner tactical bracket ticks -->
+  <g stroke="#f97316" stroke-width="3" stroke-linecap="square" fill="none">
+    <path d="M11 21 V11 H21" />
+    <path d="M43 11 H53 V21" />
+    <path d="M53 43 V53 H43" />
+    <path d="M21 53 H11 V43" />
+  </g>
+
+  <!-- Subtle cyan blueprint reticle ring & ticks -->
+  <circle cx="32" cy="32" r="19" fill="none" stroke="#38d4ff" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 5" />
+  <line x1="7" y1="32" x2="16" y2="32" stroke="#38d4ff" stroke-width="2" stroke-linecap="round" />
+  <line x1="48" y1="32" x2="57" y2="32" stroke="#38d4ff" stroke-width="2" stroke-linecap="round" />
+
+  <!-- Central 3D-printer hotend nozzle emblem -->
+  <g filter="url(#glow)">
+    <!-- Heatblock collar -->
+    <rect x="23" y="15" width="18" height="8" rx="1.5" fill="url(#orangeGrad)" />
+    <!-- Cooling fins -->
+    <rect x="26" y="11" width="12" height="3" rx="1" fill="#94a3b8" />
+    <line x1="25" y1="19" x2="39" y2="19" stroke="#0b0f14" stroke-width="1.6" />
+    <!-- Brass/Orange nozzle taper -->
+    <polygon points="24,24 40,24 35,38 29,38" fill="url(#orangeGrad)" />
+    <!-- Nozzle tip bevel -->
+    <polygon points="29,38 35,38 33.4,43 30.6,43" fill="#fbbf24" />
+    <!-- Molten filament extrusion droplet & crosshair bead -->
+    <circle cx="32" cy="48.5" r="3" fill="#38d4ff" />
+    <circle cx="32" cy="48.5" r="1.4" fill="#e0f7ff" />
+  </g>
+</svg>
